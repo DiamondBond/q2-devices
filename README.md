@@ -61,7 +61,7 @@ Once the socket is closed (the game ended), Devices drives the Q2 again. A remot
 
 A game's own input never reaches Q2 Pod, so while a game reads the controller, Devices touches `/tmp/q2-addon.seen` at most every 2 seconds; Q2 Pod takes a new time on it as input, and doesn't end the game as idle.
 
-Put `needs=devices` in the game's `q2app`: the App Store then installs Devices with the game and starts it first.
+Put `needs=devices` in the game's `q2app`: the App Store then installs Devices with the game. Devices runs while Bluetooth is on, whether a game is running or not.
 
 ## Building
 
