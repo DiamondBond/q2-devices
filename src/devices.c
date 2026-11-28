@@ -673,7 +673,8 @@ static int file_char(const char *path) {
 }
 
 static int file_put(const char *path, const char *s) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644), ok = fd >= 0 && write(fd, s, 1) == 1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644),
+        ok = fd >= 0 && write(fd, s, 1) == 1;
     if (fd >= 0) close(fd);
     return ok;
 }
@@ -693,7 +694,11 @@ static void ertm_restore(void) {
 static int l2_socket(void) {
     int fd = socket(AF_BT, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
     u8 sec[2] = { BT_SECURITY_MEDIUM, 0 };
-    if (fd >= 0) setsockopt(fd, SOL_BT, BT_SECURITY, sec, sizeof sec);
+    if (fd >= 0 && setsockopt(fd, SOL_BT, BT_SECURITY, sec, sizeof sec)) {
+        say("BT_SECURITY: errno %d", errno);
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 
@@ -758,22 +763,31 @@ static void link_close(struct link *l, struct out *o, const char *why) {
     out_release(o);    /* nothing stays held */
 }
 
+/* Whether the device is bonded: bluetoothd keeps a [LinkKey] in its info file. Only a bonded
+ * device's channels are taken, so nothing that hasn't paired with the Q2 can press its keys. */
+static int bonded(const u8 *mac) {
+    static char info[4096];
+    return bt_file(BT_STORE "/*/%s/info", mac, info, sizeof info) > 0 &&
+           (!strncmp(info, "[LinkKey]\n", 10) || strstr(info, "\n[LinkKey]\n"));
+}
+
 /* What the device is, from its descriptor: with a Gamepad or Joystick from Microsoft (Device ID
- * vendor 0x045E), or none cached, the Xbox decoder's; with Consumer or Keyboard fields, a remote;
- * another gamepad, or anything else, not read. */
+ * vendor 0x045E), the Xbox decoder's; with Consumer or Keyboard fields, a remote; another gamepad,
+ * or anything else, not read. With no descriptor cached, the Xbox decoder's when it is Microsoft's
+ * or has no Device ID at all (as the PR read every device), else not read. */
 static void link_kind(struct link *l) {
     static u8 d[4096];
+    static char info[4096];
     static const char *name[] = { "a controller", "a remote", "not read" };
     char s[20];
     int n = hid_desc(l->mac, d, sizeof d);
     hid_parse(d, n < 0 ? 0 : n, &l->hid);
-    static char info[4096];
-    int ms = bt_file(BT_STORE "/*/%s/info", l->mac, info, sizeof info) > 0 &&
-             strstr(info, "\nVendor=1118\n");
-    l->kind = n < 0 || (l->hid.gamepad && ms) ? PAD
-              : l->hid.gamepad                ? NONE
-              : l->hid.nf                     ? REMOTE
-                                              : NONE;
+    if (bt_file(BT_STORE "/*/%s/info", l->mac, info, sizeof info) < 0) info[0] = 0;
+    int ms = strstr(info, "\nVendor=1118\n") != 0, id = strstr(info, "[DeviceID]") != 0;
+    l->kind = n < 0            ? (ms || !id ? PAD : NONE)
+              : l->hid.gamepad ? (ms ? PAD : NONE)
+              : l->hid.nf      ? REMOTE
+                               : NONE;
     mac_text(l->mac, s);
     say("%s: %s", s, name[l->kind]);
 }
@@ -880,10 +894,10 @@ int main(int argc, char **argv) {
             retry_at = now + RETRY_MS;
         }
         if (pend && now >= pend_at) {
-            u8 d[8];
+            u8 desc[8];
             pend = 0;
             /* looked up now: a link's first records are stored after its pairing's SDP search */
-            if (l.ctrl < 0 && hid_desc(pend_mac, d, sizeof d) >= 0) {
+            if (l.ctrl < 0 && bonded(pend_mac) && hid_desc(pend_mac, desc, sizeof desc) >= 0) {
                 char s[20];
                 mac_text(pend_mac, s);
                 int c = l2_connect(pend_mac, PSM_CTRL),
@@ -917,25 +931,34 @@ int main(int argc, char **argv) {
         if (p[0].revents & POLLIN) { /* a device reconnecting: control first */
             int fd = accept4(lc, (void *)&a, &al, SOCK_CLOEXEC);
             if (fd >= 0) {
-                if (l.ctrl >= 0) link_close(&l, &o, "replaced");
-                l.ctrl = fd, memcpy(l.mac, a.mac, 6), link_kind(&l);
                 char s[20];
                 mac_text(a.mac, s);
+                if (!bonded(a.mac)) { /* the link there stays */
+                    say("%s opened control, not bonded: closed", s);
+                    close(fd);
+                    continue;
+                }
+                if (l.ctrl >= 0) link_close(&l, &o, "replaced");
+                l.ctrl = fd, memcpy(l.mac, a.mac, 6), link_kind(&l);
                 say("%s opened control", s);
                 pend = 0;
             }
+            continue; /* the link's fds may have changed: poll again before reading them */
         }
         if (p[1].revents & POLLIN) {
             al = sizeof a;
             int fd = accept4(li, (void *)&a, &al, SOCK_CLOEXEC);
-            char s[20];
-            mac_text(a.mac, s);
-            if (fd >= 0 && l.ctrl >= 0 && l.intr < 0 && !memcmp(a.mac, l.mac, 6)) {
-                l.intr = fd, say("%s connected in", s);
-            } else if (fd >= 0) {
-                say("%s opened interrupt with no control: closed", s);
-                close(fd);
+            if (fd >= 0) {
+                char s[20];
+                mac_text(a.mac, s);
+                if (l.ctrl >= 0 && l.intr < 0 && !memcmp(a.mac, l.mac, 6)) {
+                    l.intr = fd, say("%s connected in", s);
+                } else {
+                    say("%s opened interrupt with no control: closed", s);
+                    close(fd);
+                }
             }
+            continue;
         }
         if (p[2].revents & POLLIN) {
             int n = (int)read(hci, buf, sizeof buf);

@@ -2,7 +2,7 @@
 
 Bluetooth controllers and media remotes for [Q2 Pod](https://github.com/DiamondBond/q2-pod): an Xbox controller turns the Q2's wheel and presses its buttons, a remote plays, pauses and skips, and card games can read the whole controller.
 
-A card app for the Shanling Q2, with no row of its own. Install it from Q2 Pod's App Store, or unzip `devices.zip` at the card's root (it holds one folder, `.devices`). A game that needs it brings it along: the App Store installs Devices with the game. Q2 Pod starts it when Bluetooth turns on and stops it when Bluetooth turns off.
+A card app for the Shanling Q2, with no row of its own. It needs Q2 Pod 1.9.6 or later. Install it from Q2 Pod's App Store, or unzip `devices.zip` at the card's root (it holds one folder, `.devices`). A game that needs it brings it along: the App Store installs Devices with the game. Q2 Pod starts it when Bluetooth turns on and stops it when Bluetooth turns off.
 
 ## Devices
 
@@ -41,6 +41,8 @@ A button held is the Q2's button held, so a long press does what it does on the 
 - One device at a time: a second that connects takes the first's place.
 - Bluetooth Classic only (above).
 - While Devices runs, the Q2's Bluetooth uses L2CAP's basic mode on every link (`disable_ertm` on), as an Xbox controller drops the link when it is offered the enhanced mode. Devices puts the setting back when it stops; a restart of the Q2 does too. Headphones and phones play as before.
+- While Devices runs, ERTM is off for every Bluetooth link, so a phone or car may lose AVRCP browsing (track info, play controls and audio are unaffected). It comes back when Bluetooth is turned off or Devices is removed.
+- Only a device paired with the Q2 is read.
 - Devices reads a remote's buttons from the layout the remote describes when it pairs, as the Q2 keeps it. A remote paired before Devices was installed works too.
 
 ## For game authors

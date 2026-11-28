@@ -3,33 +3,51 @@
 # stops it with a TERM to the loop's pid in /tmp/q2-devices when Bluetooth turns off. The app runs
 # from /tmp, never the card: it and this launcher are copied there first and the card's copy of
 # this script is left at once (exec), so nothing keeps the card busy and USB storage can always
-# take it. The loop restarts the app after a failure, waiting 5 s and doubling to a minute, and
-# has it let go of any key the failed run left down.
+# take it. After a failed run the loop starts the app again at once with -c, so it lets go of any
+# key the failed run left down; after a second failure in a row it waits 5 s, then 10, 20, 40 and
+# 60, and 60 from then on. A TERM in that wait still puts disable_ertm back as the app found it.
 pid=/tmp/q2-devices
+ertm=/sys/module/bluetooth/parameters/disable_ertm
 if [ "$1" != --loop ]; then
     [ -f $pid ] && kill -0 "$(cat $pid)" 2>/dev/null && exit 0
     dir=$(cd "$(dirname "$0")" && pwd)
-    cp -f "$dir/q2-devices" /tmp/q2-devices.bin && chmod 755 /tmp/q2-devices.bin || exit 1
-    cp -f "$0" /tmp/q2-devices.run || exit 1
+    rm -f /tmp/q2-devices.bin /tmp/q2-devices.run
+    cp "$dir/q2-devices" /tmp/q2-devices.bin && chmod 755 /tmp/q2-devices.bin || exit 1
+    cp "$0" /tmp/q2-devices.run || exit 1
     cd /tmp
     exec /bin/sh /tmp/q2-devices.run --loop
 fi
 (
     child=
-    trap '[ -n "$child" ] && kill -TERM $child 2>/dev/null && wait $child; rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run; exit 0' TERM INT
+    end() {
+        [ -n "$child" ] && kill -TERM $child 2>/dev/null && wait $child
+        [ "$(cat /tmp/q2-devices.ertm 2>/dev/null)" = N ] && echo 0 > $ertm
+        rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run /tmp/q2-devices.ertm
+        exit 0
+    }
+    trap end TERM INT
     delay=5
     clear=
+    failed=
     while :; do
         /tmp/q2-devices.bin $clear &
         child=$!
         wait $child
         code=$?
+        child=
         [ $code = 0 ] && break
-        sleep $delay &
-        wait $! # a TERM ends the wait at once
-        [ $delay -lt 60 ] && delay=$((delay * 2))
         clear=-c # a run that failed may have left a key down
+        if [ -n "$failed" ]; then
+            sleep $delay &
+            child=$!
+            wait $child # a TERM ends the wait at once
+            child=
+            delay=$((delay * 2))
+            [ $delay -gt 60 ] && delay=60
+        fi
+        failed=1
     done
     rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run
 ) </dev/null >/dev/null 2>&1 &
+rm -f $pid
 echo $! > $pid

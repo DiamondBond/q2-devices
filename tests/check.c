@@ -252,6 +252,20 @@ static void extra(void) {
         "Product=736\n");
     link_kind(&l);
     CHECK(l.kind == PAD, "xbox: %d", l.kind);
+    /* bonded: a [LinkKey] in its info file */
+    CHECK(!bonded(mac) && !bonded(other), "not bonded");
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66/info",
+        "[General]\nName=Xbox Wireless Controller\n\n[LinkKey]\nKey=00\n\n[DeviceID]\n"
+        "Source=2\nVendor=1118\n");
+    CHECK(bonded(mac), "bonded");
+    /* nothing cached: the Xbox decoder's if Microsoft's or with no Device ID, else not read */
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/cache/11:22:33:44:55:66", "[ServiceRecords]\n");
+    link_kind(&l);
+    CHECK(l.kind == PAD, "uncached xbox: %d", l.kind);
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66/info",
+        "[LinkKey]\nKey=00\n\n[DeviceID]\nSource=2\nVendor=1452\n");
+    link_kind(&l);
+    CHECK(l.kind == NONE && bonded(mac), "uncached other: %d", l.kind);
     /* every cut of the record, and noise: never read past it */
     for (int cut = 0; cut < (int)strlen(hex); cut += 2) {
         u8 r[600];
