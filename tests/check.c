@@ -1,8 +1,8 @@
 /* The checks of src/devices.c, on this computer (no Bluetooth, no Q2): the Xbox decoder, the
- * mapping, the wheel finger, the hand-over to a game that reads the controller, bluetoothd's cache
- * and the ERTM switch. The firmware side is modelled as tools/q2remote.py drives it: a tick per
- * WHEEL_UNITS (28) of travel at 50%, positive (next) as x falls, carried across samples while the
- * finger is down. */
+ * mapping, the wheel finger, the hand-over to a game that reads the controller, bluetoothd's cache,
+ * the ERTM switch and another gamepad read by its descriptor. The firmware side is modelled as
+ * tools/q2remote.py drives it: a tick per WHEEL_UNITS (28) of travel at 50%, positive (next) as x
+ * falls, carried across samples while the finger is down. */
 #define NO_MAIN
 #define DIR "/tmp/q2-devices-check"
 #define PAD_SOCK DIR "/pad"
@@ -11,6 +11,7 @@
 #define BT_STORE DIR "/bluetooth"
 #define ERTM_PARAM DIR "/disable_ertm"
 #define ERTM_SAVE DIR "/ertm"
+#define BUTTONS_FILE DIR "/buttons"
 #include "../src/devices.c"
 
 static int fails, checks;
@@ -122,6 +123,18 @@ static void remote_case(const char *what, const u8 *desc, int dn, const u8 *down
     CHECK(!strcmp(s, want), "%s: %s", what, s);
 }
 
+/* Another gamepad: report 1 holds X Y (0 to 255, its maximum the one byte ff), Z Rz (-127 to 127),
+ * the hat, 14 buttons and Rx Ry (the triggers); report 2 a Consumer key, no pad field. */
+static const u8 pad_desc[] = {
+    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x25, 0xff,
+    0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0x09, 0x32, 0x09, 0x35, 0x15, 0x81, 0x25, 0x7f, 0x95, 0x02,
+    0x81, 0x02, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42, 0x05, 0x09,
+    0x19, 0x01, 0x29, 0x0e, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0e, 0x81, 0x02, 0x75, 0x06, 0x95, 0x01,
+    0x81, 0x03, 0x05, 0x01, 0x09, 0x33, 0x09, 0x34, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x02, 0x81,
+    0x02, 0xc0, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02, 0x0a, 0x23, 0x02, 0x25, 0x01, 0x75,
+    0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x81, 0x03, 0xc0
+};
+
 static void remotes(void) {
     /* Consumer Control, report 3: one 16-bit usage, an array (the common remote) */
     static const u8 cc[] = { 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x15,
@@ -181,17 +194,73 @@ static void remotes(void) {
     CHECK(!h.gamepad && !h.nf, "mouse");
     /* every cut and noise, descriptors and reports, under ASan: never past their ends */
     srand(2);
-    for (int i = 0; i < 50000; ++i) {
-        int dn = rand() % 48, rn = rand() % 12;
-        const u8 *base = i % 2 ? kb : cc;
-        int bn = i % 2 ? (int)sizeof kb : (int)sizeof cc;
+    for (int i = 0; i < 60000; ++i) {
+        int dn = rand() % 112, rn = rand() % 12;
+        const u8 *base = i % 3 == 2 ? pad_desc : i % 3 ? kb : cc;
+        int bn = i % 3 == 2 ? (int)sizeof pad_desc : i % 3 ? (int)sizeof kb : (int)sizeof cc;
         u8 *d = malloc((size_t)dn + 1), *r = malloc((size_t)rn + 1);
+        struct pad p;
         for (int j = 0; j < dn; ++j) d[j] = j < bn && rand() % 4 ? base[j] : (u8)rand();
         for (int j = 0; j < rn; ++j) r[j] = (u8)rand();
         hid_parse(d, dn, &h);
         remote_keys(&h, r, rn);
+        pad_read(&h, r, rn, &p);
         free(d), free(r);
     }
+}
+
+/* Another gamepad through a link: its fields as the pad's, its buttons by BUTTONS_FILE; the same
+ * layout from Microsoft stays the Xbox decoder's. */
+static void gamepads(void) {
+    struct out o;
+    struct link l;
+    char s[256], hex[600], file[700];
+    memset(&o, 0, sizeof o);
+    o.keyfd = key_pipe[1], o.wheelfd = wheel_pipe[1];
+    link_reset(&l);
+    hid_parse(pad_desc, sizeof pad_desc, &l.hid);
+    l.kind = GAMEPAD;
+    u8 on[] = { 0xa1, 0x01, 0xff, 0x80, 0x81, 0x7f, 0x12, 0, 0, 0xff, 0 }; /* button 1, hat right */
+    report(&l, &o, on, sizeof on, 0);
+    CHECK(l.pad.btn == (B_A | D_RIGHT) && l.pad.lx == 65535 && l.pad.ly == 32896 && !l.pad.rx &&
+              l.pad.ry == 65535 && l.pad.lt == 1023 && !l.pad.rt,
+          "gamepad: btn %x L %u,%u R %u,%u T %u,%u", l.pad.btn, l.pad.lx, l.pad.ly, l.pad.rx,
+          l.pad.ry, l.pad.lt, l.pad.rt);
+    u8 other[] = { 0xa1, 0x02, 0x01 };
+    report(&l, &o, other, sizeof other, 0);
+    CHECK(l.pad.btn == (B_A | D_RIGHT), "report 2 let go: btn %x", l.pad.btn);
+    u8 off[] = { 0xa1, 0x01, 0x80, 0x80, 0, 0, 0x08, 0, 0, 0, 0 };
+    report(&l, &o, off, sizeof off, 0);
+    key_log(s);
+    CHECK(!strcmp(s, "+116 +163 -116 -163 "), "gamepad keys: %s", s);
+    /* its line, by the Name= in its info: button 1 B, 2 none, 3 A, the rest as before (8 Menu,
+     * 12 none) */
+    put(BUTTONS_FILE, "Other Pad=Xbox\r\nTest Pad=B - A\r\n");
+    u8 mac[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };
+    record_hex(pad_desc, sizeof pad_desc, hex);
+    snprintf(file, sizeof file, "[ServiceRecords]\n0x00010001=%s\n", hex);
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/cache/11:22:33:44:55:66", file);
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66/info",
+        "[General]\nName=Test Pad\n\n[DeviceID]\nVendor=1356\n");
+    memcpy(l.mac, mac, 6);
+    link_kind(&l);
+    u8 three[] = { 0xa1, 0x01, 0x80, 0x80, 0, 0, 0x78, 0x88, 0, 0, 0 }; /* buttons 1-3, 8, 12 */
+    report(&l, &o, three, sizeof three, 0);
+    CHECK(l.kind == GAMEPAD && l.pad.btn == (B_A | B_B | B_MENU), "bound: kind %d btn %x", l.kind,
+          l.pad.btn);
+    report(&l, &o, off, sizeof off, 0);
+    key_log(s);
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66/info",
+        "[General]\nName=Test Pad\n\n[DeviceID]\nVendor=1118\n");
+    link_kind(&l);
+    CHECK(l.kind == PAD, "Microsoft's whole layout: %d", l.kind);
+    /* Brake and Accelerator are LT and RT by their usages, in either order */
+    static const u8 sim[] = { 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x05, 0x02,
+                              0x09, 0xc4, 0x09, 0xc5, 0x15, 0x00, 0x26, 0xff,
+                              0x03, 0x75, 0x0a, 0x95, 0x02, 0x81, 0x02, 0xc0 };
+    hid_parse(sim, sizeof sim, &l.hid);
+    pad_read(&l.hid, (const u8 *)"\xff\x03\x00", 3, &l.pad);
+    CHECK(!l.pad.lt && l.pad.rt == 1023, "brake, accelerator: %u, %u", l.pad.lt, l.pad.rt);
 }
 
 static void extra(void) {
@@ -245,7 +314,7 @@ static void extra(void) {
     put(BT_STORE "/AA:BB:CC:DD:EE:FF/cache/11:22:33:44:55:66", file);
     memcpy(l.mac, mac, 6);
     link_kind(&l);
-    CHECK(l.kind == NONE, "other gamepad: %d", l.kind);
+    CHECK(l.kind == GAMEPAD, "other gamepad: %d", l.kind);
     if (system("mkdir -p " BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66")) ++fails;
     put(BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66/info",
         "[General]\nName=Xbox Wireless Controller\n\n[DeviceID]\nSource=2\nVendor=1118\n"
@@ -297,6 +366,7 @@ int main(void) {
     struct link l;
     memset(&o, 0, sizeof o);
     link_reset(&l);
+    l.kind = PAD; /* the Xbox decoder's */
     o.keyfd = key_pipe[1], o.wheelfd = wheel_pipe[1];
     long t = 1000;
     int down = 0, x0 = -1, acc = 0, ticks;
@@ -469,6 +539,7 @@ int main(void) {
     CHECK(!down && !o.touching && !o.keys, "clear: finger");
     extra();
     remotes();
+    gamepads();
     printf("%d of %d checks failed\n", fails, checks);
     return fails != 0;
 }

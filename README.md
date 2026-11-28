@@ -8,8 +8,9 @@ A card app for the Shanling Q2, with no row of its own. It needs Q2 Pod 1.9.6 or
 
 - **Xbox One S and Xbox Wireless controllers** over Bluetooth Classic.
 - **Media remotes** that send Play/Pause, Next and Previous: Bluetooth Classic remotes, ring and steering-wheel buttons, and keyboards' media keys.
+- **Other gamepads and joysticks** over Bluetooth Classic, read by the layout they describe.
 
-Other game controllers and typing keyboards aren't read. Bluetooth LE devices can't work: the Q2's kernel has no uhid, the way in for them, so a controller that connects over LE only isn't read either.
+Typing keyboards, and controllers that describe no gamepad or joystick, aren't read. Bluetooth LE devices can't work: the Q2's kernel has no uhid, the way in for them, so a controller that connects over LE only isn't read either.
 
 ## Pairing
 
@@ -29,6 +30,8 @@ The device then connects by itself each time it turns on while the Q2's Bluetoot
 | Y, Menu | Play/Pause |
 | D-pad left/right, LB/RB, left stick left/right | Previous / Next |
 
+Another gamepad works as an Xbox controller, its buttons 1 to 10 as A, B, X, Y, LB, RB, View, Menu, LS and RS, its hat as the D-pad and its first two axes as the left stick. `buttons`, below, changes its buttons.
+
 | Remote | Does |
 | --- | --- |
 | Play/Pause, Play, Pause | Play/Pause |
@@ -36,13 +39,23 @@ The device then connects by itself each time it turns on while the Q2's Bluetoot
 
 A button held is the Q2's button held, so a long press does what it does on the Q2. A remote's volume keys do nothing: the Q2 changes the volume with its wheel, and has no volume key a program can press.
 
+## A gamepad's buttons
+
+`.devices/buttons` on the card sets another gamepad's buttons: a line for each gamepad, its name as the Bluetooth list shows it, `=`, then what its buttons 1, 2, 3 and on are, each one of `A B X Y LB RB View Menu Xbox LS RS Up Down Left Right`, or `-` for none. Buttons after the line's last word keep their places above. Devices reads the line when the gamepad connects, and an update leaves the file.
+
+```
+Bluetooth Gamepad=B A Y X LB RB - - View Menu LS RS Xbox
+```
+
+makes button 1 B, 2 A, 3 Y and 4 X, 7 and 8 nothing, and 13 the Xbox button, Return in a game.
+
 ## Limits
 
 - One device at a time: a second that connects takes the first's place.
 - Bluetooth Classic only (above).
 - While Devices runs, the Q2's Bluetooth uses L2CAP's basic mode on every link (`disable_ertm` on), as an Xbox controller drops the link when it is offered the enhanced mode. Headphones and phones play as before, but a phone or car may lose AVRCP browsing; track info, play controls and audio are unaffected. Devices puts the setting back when it stops, and a restart of the Q2 does too.
 - Only a device paired with the Q2 is read.
-- Devices reads a remote's buttons from the layout the remote describes when it pairs, as the Q2 keeps it. A remote paired before Devices was installed works too.
+- Devices reads a remote's or another gamepad's buttons from the layout it describes when it pairs, as the Q2 keeps it. One paired before Devices was installed works too.
 
 ## For game authors
 
@@ -56,6 +69,7 @@ p BUTTONS LX LY RX RY LT RT
 - `LX LY RX RY`: the sticks, -32768 to 32767 from centre, x rising to the right and y rising down.
 - `LT RT`: the triggers, 0 to 1023.
 - A disconnect sends `p 0 0 0 0 0 0 0`.
+- Another gamepad's line has its buttons as above, its hat as the D-pad, its X, Y, Z, Rx, Ry and Rz axes, in the order its layout lists them, as `LX LY RX RY LT RT`, and Brake and Accelerator as `LT` and `RT`.
 
 Once the socket is closed (the game ended), Devices drives the Q2 again. A remote is not sent to the game: its keys stay the Q2's.
 

@@ -15,8 +15,9 @@
  *
  * Decoded: the Xbox One S / Xbox Wireless Controller's Classic HID reports: report 1, 16 bytes on
  * older firmware (buttons packed, as read from a 1708's log) or 17 (SDL's HIDAPI Xbox One layout);
- * report 2, the Xbox button; and a media remote's Play/Pause, Next and Previous, read by its
- * report descriptor. Other reports are printed under -v and otherwise ignored.
+ * report 2, the Xbox button; another gamepad's buttons, hat and axes, and a media remote's
+ * Play/Pause, Next and Previous, read by their report descriptors. Other reports are printed under
+ * -v and otherwise ignored.
  *
  * The Xbox decoder, the mapping, the wheel finger and the game feed are Carbon-66's q2pad, from
  * Q2 Pod's pull request #528. */
@@ -68,6 +69,9 @@
 #endif
 #ifndef ERTM_SAVE
 #define ERTM_SAVE "/tmp/q2-devices.ertm"
+#endif
+#ifndef BUTTONS_FILE
+#define BUTTONS_FILE "/mnt/mmc/.devices/buttons" /* the owner's (bind_read) */
 #endif
 
 #define AF_BT 31
@@ -158,20 +162,22 @@ struct pad {
 
 static u16 le16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
 
+/* A hat's ways, 1 (up) on clockwise; 0 none. */
+static const unsigned hat[9] = {
+    0,      D_UP,         D_UP | D_RIGHT, D_RIGHT, D_DOWN | D_RIGHT, D_DOWN, D_DOWN | D_LEFT,
+    D_LEFT, D_UP | D_LEFT
+};
+/* Older Xbox firmware's packed buttons, and another gamepad's buttons 1 to 10 (pad_read). */
+static const unsigned packed[10] = { B_A, B_B, B_X, B_Y, B_LB, B_RB, B_VIEW, B_MENU, B_LS, B_RS };
+
 /* r: the report from its ID, n bytes. 1 when it changed the state. */
 static int xbox_decode(const u8 *r, int n, struct pad *p) {
-    static const unsigned hat[9] = {
-        0,      D_UP,         D_UP | D_RIGHT, D_RIGHT, D_DOWN | D_RIGHT, D_DOWN, D_DOWN | D_LEFT,
-        D_LEFT, D_UP | D_LEFT
-    };
     if (n >= 16 && r[0] == 0x01) {
         unsigned b = p->btn & B_GUIDE; /* report 2's */
         p->lx = le16(r + 1), p->ly = le16(r + 3), p->rx = le16(r + 5), p->ry = le16(r + 7);
         p->lt = le16(r + 9), p->rt = le16(r + 11);
         if (r[13] <= 8) b |= hat[r[13]];
         if (n == 16) { /* older firmware (16 bytes): packed A B X Y LB RB View Menu, then LS RS */
-            static const unsigned packed[10] = { B_A,  B_B,    B_X,    B_Y,  B_LB,
-                                                 B_RB, B_VIEW, B_MENU, B_LS, B_RS };
             unsigned bits = (unsigned)(r[14] | r[15] << 8);
             for (int i = 0; i < 10; ++i)
                 if (bits & 1u << i) b |= packed[i];
@@ -420,12 +426,14 @@ static int raw_send(const struct pad *p) {
     return errno == EAGAIN; /* a full queue: the game is there, just behind */
 }
 
-/* ---- a media remote ----
+/* ---- a media remote, another gamepad ----
  * A remote's reports are laid out by its HID report descriptor (from bluetoothd's cache, below).
  * Of it only the Input fields on the Consumer page (0x0C) and the Keyboard page (7) are kept, and
  * of their usages only Play/Pause, Play, Pause, Next and Previous are read (as the kernel's
  * hid-input maps them: Consumer 0xCD, 0xB0, 0xB1, 0xB5, 0xB6; Keyboard 0xE8, 0xEB, 0xEA). The Q2
- * has no volume key a program can press, so a remote's volume keys do nothing.
+ * has no volume key a program can press, so a remote's volume keys do nothing. After a Gamepad or
+ * Joystick collection opens, the Generic Desktop (1), Simulation (2) and Button (9) pages' fields
+ * are kept too, for pad_read.
  * ponytail: Push and Pop (0xA4, 0xB4) are not followed, and a field keeps 8 usages (the rest read
  * as none); a descriptor that needs more misses some keys. */
 #define FIELDS 16
@@ -433,19 +441,21 @@ struct field {
     u8 id, array, has_min, cut;
     u16 page, size, count, umin, nu, u[8];
     unsigned bit;
-    int lmin;
+    int lmin, lmax;
 };
 struct hid {
     int ids, gamepad, nf;
+    unsigned bind[32]; /* a gamepad's Button k is bind[k - 1] of the pad's buttons */
     struct field f[FIELDS];
 };
 
 static void hid_parse(const u8 *d, int n, struct hid *h) {
     static unsigned bits[256]; /* each report's bits so far */
     unsigned page = 0, upage = 0, size = 0, count = 0, umin = 0, nu = 0, u[8], id = 0;
-    int lmin = 0, has_min = 0;
+    int lmin = 0, lmax = 0, has_min = 0;
     memset(h, 0, sizeof *h);
     memset(bits, 0, sizeof bits);
+    memcpy(h->bind, packed, sizeof packed);
     for (int i = 0; i < n;) {
         u8 b = d[i++];
         if (b == 0xfe) { /* a long item: its size, its tag, its data */
@@ -465,6 +475,9 @@ static void hid_parse(const u8 *d, int n, struct hid *h) {
             break;
         case 0x14:
             lmin = sv;
+            break;
+        case 0x24: /* as Linux reads it: unsigned unless the minimum is negative */
+            lmax = lmin < 0 ? sv : (int)v;
             break;
         case 0x74:
             size = v;
@@ -493,13 +506,14 @@ static void hid_parse(const u8 *d, int n, struct hid *h) {
             break;
         case 0x80: { /* Input */
             unsigned fp = upage ? upage : page;
-            if ((fp == 0x0c || fp == 7) && !(v & 1) && size && size <= 16 && count &&
+            int pad = h->gamepad && (fp == 1 || fp == 2 || fp == 9);
+            if ((fp == 0x0c || fp == 7 || pad) && !(v & 1) && size && size <= 16 && count &&
                 h->nf < FIELDS && (nu || has_min)) {
                 struct field *f = &h->f[h->nf++];
                 f->id = (u8)id, f->array = !(v & 2), f->has_min = (u8)has_min;
                 f->page = (u16)fp, f->size = (u16)size, f->count = (u16)count;
                 f->umin = (u16)umin, f->nu = (u16)(nu < 8 ? nu : 8), f->cut = nu > 8,
-                f->lmin = lmin, f->bit = bits[id];
+                f->lmin = lmin, f->lmax = lmax, f->bit = bits[id];
                 for (unsigned k = 0; k < f->nu; ++k) f->u[k] = (u16)u[k];
             }
             if (size <= 32 && count <= 4096) bits[id] += size * count;
@@ -522,9 +536,25 @@ static unsigned media_key(unsigned page, unsigned usage) {
     return usage == 0xe8 ? K_PLAY : usage == 0xeb ? K_NEXT : usage == 0xea ? K_PREV : 0;
 }
 
+/* Field f's value c in report r (n bytes, after its ID) into *v: its usage, or -1 with none or past
+ * the report. */
+static long field_get(const struct field *f, const u8 *r, int n, unsigned c, unsigned *v) {
+    unsigned bit = f->bit + c * f->size;
+    *v = 0;
+    if (bit + f->size > (unsigned)n * 8) return -1;
+    for (unsigned k = 0; k < f->size; ++k)
+        *v |= (unsigned)(r[(bit + k) / 8] >> (bit + k) % 8 & 1) << k;
+    if (f->array) {
+        long i = (long)*v - f->lmin;
+        return f->has_min ? f->umin + i : i >= 0 && i < f->nu ? f->u[i] : -1;
+    }
+    /* past its list a field repeats its last usage, if the list is whole */
+    return f->has_min ? f->umin + (long)c : c < f->nu ? f->u[c] : f->cut ? -1 : f->u[f->nu - 1];
+}
+
 /* The Q2's keys a remote's report r (n bytes, from its ID) holds down. */
 static unsigned remote_keys(const struct hid *h, const u8 *r, int n) {
-    unsigned id = 0, keys = 0;
+    unsigned id = 0, keys = 0, v;
     if (h->ids) {
         if (n < 1) return 0;
         id = *r++, --n;
@@ -532,29 +562,75 @@ static unsigned remote_keys(const struct hid *h, const u8 *r, int n) {
     for (const struct field *f = h->f; f < h->f + h->nf; ++f) {
         if (f->id != id) continue;
         for (unsigned c = 0; c < f->count; ++c) {
-            unsigned bit = f->bit + c * f->size, v = 0;
-            if (bit + f->size > (unsigned)n * 8) break;
-            for (unsigned k = 0; k < f->size; ++k)
-                v |= (unsigned)(r[(bit + k) / 8] >> (bit + k) % 8 & 1) << k;
-            long usage = -1;
-            if (f->array) {
-                long i = (long)v - f->lmin;
-                usage = f->has_min ? f->umin + i : i >= 0 && i < f->nu ? f->u[i] : -1;
-            } else if (v) { /* past its list a field repeats its last usage, if the list is whole */
-                usage = f->has_min  ? f->umin + (long)c
-                        : c < f->nu ? f->u[c]
-                        : f->cut    ? -1
-                                    : f->u[f->nu - 1];
-            }
-            if (usage > 0) keys |= media_key(f->page, (unsigned)usage);
+            long usage = field_get(f, r, n, c, &v);
+            if (usage > 0 && (f->array || v)) keys |= media_key(f->page, (unsigned)usage);
         }
     }
     return keys;
 }
 
+/* A gamepad's report r (n bytes, from its ID) into p, by its descriptor: Button k is
+ * h->bind[k - 1], the hat the D-pad, the X, Y, Z, Rx, Ry and Rz it holds, in the descriptor's
+ * order, LX LY RX RY LT RT, and Brake and Accelerator LT and RT. 1 when the report holds any.
+ * ponytail: the axes can't be bound; a pad that lists its sticks otherwise needs a second part to
+ * its line in BUTTONS_FILE. */
+static int pad_read(const struct hid *h, const u8 *r, int n, struct pad *p) {
+    u16 *axis[6] = { &p->lx, &p->ly, &p->rx, &p->ry, &p->lt, &p->rt };
+    unsigned id = 0, btn = 0, v, ax = 0;
+    int got = 0;
+    if (h->ids) {
+        if (n < 1) return 0;
+        id = *r++, --n;
+    }
+    for (const struct field *f = h->f; f < h->f + h->nf; ++f) {
+        if (f->id != id || f->page == 0x0c || f->page == 7) continue;
+        got = 1;
+        for (unsigned c = 0; c < f->count; ++c) {
+            long u = field_get(f, r, n, c, &v);
+            int x = f->lmin < 0 && v >> (f->size - 1) ? (int)v - (1 << f->size) : (int)v;
+            unsigned d = (unsigned)x - (unsigned)f->lmin,
+                     range = (unsigned)f->lmax - (unsigned)f->lmin, slot = 6;
+            if (f->page == 9 && u > 0 && u <= 32 && (f->array || v)) btn |= h->bind[u - 1];
+            if (f->page == 1 && u == 0x39 && d < 8) btn |= hat[d + 1];
+            if (f->page == 1 && u >= 0x30 && u <= 0x35) slot = ax++;
+            if (f->page == 2 && (u == 0xc5 || u == 0xc4)) slot = u == 0xc5 ? 4 : 5;
+            if (slot < 6 && f->lmin < f->lmax && d <= range) /* d wraps below the minimum */
+                *axis[slot] = (u16)(d * (slot < 4 ? 65535u : 1023u) / range);
+        }
+    }
+    if (got) p->btn = btn;
+    return got;
+}
+
+/* The device's line in BUTTONS_FILE, found by the Name= in its info, as the Bluetooth list shows
+ * it, into h->bind: word k names Button k's pad button, anything else none. */
+static void bind_read(const char *info, struct hid *h) {
+    static const char *const name[15] = { "A",    "B",  "X",  "Y",  "LB",   "RB",   "View", "Menu",
+                                          "Xbox", "LS", "RS", "Up", "Down", "Left", "Right" };
+    static char buf[4096];
+    const char *nm = strstr(info, "\nName=");
+    char key[260], *at;
+    FILE *f = nm ? fopen(BUTTONS_FILE, "r") : 0;
+    if (!f) return;
+    buf[0] = '\n';
+    buf[1 + fread(buf + 1, 1, sizeof buf - 2, f)] = 0;
+    fclose(f);
+    snprintf(key, sizeof key, "\n%.*s=", (int)strcspn(nm + 6, "\r\n"), nm + 6);
+    if (!(at = strstr(buf, key))) return;
+    at += strlen(key);
+    at[strcspn(at, "\r\n")] = 0;
+    int k = 0;
+    for (char *w = strtok(at, " \t"); w && k < 32; w = strtok(0, " \t"), ++k) {
+        h->bind[k] = 0;
+        for (int i = 0; i < 15; ++i)
+            if (!strcasecmp(w, name[i])) h->bind[k] = 1u << i;
+    }
+}
+
 /* ---- Bluetooth ---- */
 
-enum { PAD, REMOTE, NONE }; /* a link's kind: a controller, a remote, a device not read */
+/* a link's kind: an Xbox controller, a remote, a device not read, another gamepad */
+enum { PAD, REMOTE, NONE, GAMEPAD };
 
 struct link {
     int ctrl, intr, sx, sy, kind;
@@ -772,36 +848,40 @@ static int bonded(const u8 *mac) {
 }
 
 /* What the device is, from its descriptor: with a Gamepad or Joystick from Microsoft (Device ID
- * vendor 0x045E), the Xbox decoder's; with Consumer or Keyboard fields, a remote; another gamepad,
- * or anything else, not read. With no descriptor cached, the Xbox decoder's when it is Microsoft's
- * or has no Device ID at all (as the PR read every device), else not read. */
+ * vendor 0x045E), the Xbox decoder's; another gamepad, pad_read's, its buttons bound by
+ * BUTTONS_FILE; with Consumer or Keyboard fields, a remote; anything else, not read. With no
+ * descriptor cached, the Xbox decoder's when it is Microsoft's or has no Device ID at all (as the
+ * PR read every device), else not read. */
 static void link_kind(struct link *l) {
     static u8 d[4096];
     static char info[4096];
-    static const char *name[] = { "a controller", "a remote", "not read" };
+    static const char *name[] = { "a controller", "a remote", "not read", "a gamepad" };
     char s[20];
     int n = hid_desc(l->mac, d, sizeof d);
     hid_parse(d, n < 0 ? 0 : n, &l->hid);
     if (bt_file(BT_STORE "/*/%s/info", l->mac, info, sizeof info) < 0) info[0] = 0;
     int ms = strstr(info, "\nVendor=1118\n") != 0, id = strstr(info, "[DeviceID]") != 0;
     l->kind = n < 0            ? (ms || !id ? PAD : NONE)
-              : l->hid.gamepad ? (ms ? PAD : NONE)
+              : l->hid.gamepad ? (ms ? PAD : GAMEPAD)
               : l->hid.nf      ? REMOTE
                                : NONE;
+    if (l->kind == GAMEPAD) bind_read(info, &l->hid);
     mac_text(l->mac, s);
     say("%s: %s", s, name[l->kind]);
 }
 
 static void report(struct link *l, struct out *o, const u8 *buf, int n, long now) {
     if (n < 2 || buf[0] != 0xa1) return; /* DATA | Input */
-    if (l->kind != PAD) { /* a remote presses its keys, held as it holds them; no game feed */
+    /* a remote presses its keys, held as it holds them; no game feed */
+    if (l->kind == REMOTE || l->kind == NONE) {
         unsigned k = l->kind == REMOTE ? remote_keys(&l->hid, buf + 1, n - 1) : 0;
         if (verbose || dry) say("report %02x, %d bytes -> keys %x", buf[1], n - 1, k);
         out_open(o);
         if (l->kind == REMOTE) keys_apply(o, k);
         return;
     }
-    int changed = xbox_decode(buf + 1, n - 1, &l->pad);
+    int changed = l->kind == PAD ? xbox_decode(buf + 1, n - 1, &l->pad)
+                                 : pad_read(&l->hid, buf + 1, n - 1, &l->pad);
     struct want w;
     map_pad(&l->pad, &l->sx, &l->sy, &w);
     if (verbose || dry) {
