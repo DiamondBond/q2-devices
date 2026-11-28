@@ -1,0 +1,32 @@
+#!/bin/sh
+# Installed as /mnt/mmc/.devices/run. Q2 Pod runs it when Bluetooth turns on (q2app's bt=1) and
+# stops it with a TERM to the loop's pid in /tmp/q2-devices when Bluetooth turns off. The app runs
+# from /tmp, never the card: it and this launcher are copied there first and the card's copy of
+# this script is left at once (exec), so nothing keeps the card busy and USB storage can always
+# take it. The loop restarts the app after a failure, waiting 5 s and doubling to a minute.
+pid=/tmp/q2-devices
+if [ "$1" != --loop ]; then
+    [ -f $pid ] && kill -0 "$(cat $pid)" 2>/dev/null && exit 0
+    dir=$(cd "$(dirname "$0")" && pwd)
+    cp -f "$dir/q2-devices" /tmp/q2-devices.bin && chmod 755 /tmp/q2-devices.bin || exit 1
+    cp -f "$0" /tmp/q2-devices.run || exit 1
+    cd /tmp
+    exec /bin/sh /tmp/q2-devices.run --loop
+fi
+(
+    child=
+    trap '[ -n "$child" ] && kill -TERM $child 2>/dev/null && wait $child; rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run; exit 0' TERM INT
+    delay=5
+    while :; do
+        /tmp/q2-devices.bin &
+        child=$!
+        wait $child
+        code=$?
+        [ $code = 0 ] && break
+        sleep $delay &
+        wait $! # a TERM ends the wait at once
+        [ $delay -lt 60 ] && delay=$((delay * 2))
+    done
+    rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run
+) </dev/null >/dev/null 2>&1 &
+echo $! > $pid
