@@ -3,7 +3,8 @@
 # stops it with a TERM to the loop's pid in /tmp/q2-devices when Bluetooth turns off. The app runs
 # from /tmp, never the card: it and this launcher are copied there first and the card's copy of
 # this script is left at once (exec), so nothing keeps the card busy and USB storage can always
-# take it. The loop restarts the app after a failure, waiting 5 s and doubling to a minute.
+# take it. The loop restarts the app after a failure, waiting 5 s and doubling to a minute, and
+# has it let go of any key the failed run left down.
 pid=/tmp/q2-devices
 if [ "$1" != --loop ]; then
     [ -f $pid ] && kill -0 "$(cat $pid)" 2>/dev/null && exit 0
@@ -17,8 +18,9 @@ fi
     child=
     trap '[ -n "$child" ] && kill -TERM $child 2>/dev/null && wait $child; rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run; exit 0' TERM INT
     delay=5
+    clear=
     while :; do
-        /tmp/q2-devices.bin &
+        /tmp/q2-devices.bin $clear &
         child=$!
         wait $child
         code=$?
@@ -26,6 +28,7 @@ fi
         sleep $delay &
         wait $! # a TERM ends the wait at once
         [ $delay -lt 60 ] && delay=$((delay * 2))
+        clear=-c # a run that failed may have left a key down
     done
     rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run
 ) </dev/null >/dev/null 2>&1 &

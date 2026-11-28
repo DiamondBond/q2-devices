@@ -13,9 +13,10 @@
 #define ERTM_SAVE DIR "/ertm"
 #include "../src/devices.c"
 
-static int fails;
+static int fails, checks;
 #define CHECK(c, ...)                                                                              \
     do {                                                                                           \
+        ++checks;                                                                                  \
         if (!(c)) {                                                                                \
             ++fails;                                                                               \
             printf("FAIL %s:%d: ", __FILE__, __LINE__);                                            \
@@ -157,6 +158,16 @@ static void remotes(void) {
                 (const u8 *)"\0\0\0\0\0\0\0\0", 8, "+163 -163 ");
     remote_case("keyboard play", kb, sizeof kb, (const u8 *)"\x02\x00\x04\xe8\x00\x00\x00\x00",
                 (const u8 *)"\0\0\0\0\0\0\0\0", 8, "+108 -108 ");
+    /* twelve usages, one bit each: the ninth on is past the kept eight and reads as none */
+    static const u8 b12[] = { 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x25,
+                              0x01, 0x75, 0x01, 0x95, 0x0c, 0x09, 0x30, 0x09, 0x40,
+                              0x09, 0x41, 0x09, 0x42, 0x09, 0x43, 0x09, 0x44, 0x09,
+                              0x45, 0x09, 0xb5, 0x09, 0xcd, 0x09, 0xb6, 0x09, 0xe9,
+                              0x09, 0xea, 0x81, 0x02, 0x95, 0x04, 0x81, 0x01, 0xc0 };
+    remote_case("12 usages, the 8th", b12, sizeof b12, (const u8 *)"\x80\x00",
+                (const u8 *)"\x00\x00", 2, "+163 -163 ");
+    remote_case("12 usages, the 9th", b12, sizeof b12, (const u8 *)"\x00\x01",
+                (const u8 *)"\x00\x00", 2, "");
     /* a controller's descriptor (a Gamepad, and a Consumer report for its Xbox button) */
     static const u8 gp[] = { 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0xc0,
                              0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02, 0x0a,
@@ -227,6 +238,20 @@ static void extra(void) {
     memcpy(l.mac, other, 6);
     link_kind(&l);
     CHECK(l.kind == PAD, "kind uncached: %d", l.kind);
+    /* a gamepad: the Xbox decoder's when Microsoft's (Device ID vendor 0x045E), else not read */
+    static const u8 gp[] = { 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0xc0 };
+    record_hex(gp, sizeof gp, hex);
+    snprintf(file, sizeof file, "[ServiceRecords]\n0x00010001=%s\n", hex);
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/cache/11:22:33:44:55:66", file);
+    memcpy(l.mac, mac, 6);
+    link_kind(&l);
+    CHECK(l.kind == NONE, "other gamepad: %d", l.kind);
+    if (system("mkdir -p " BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66")) ++fails;
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66/info",
+        "[General]\nName=Xbox Wireless Controller\n\n[DeviceID]\nSource=2\nVendor=1118\n"
+        "Product=736\n");
+    link_kind(&l);
+    CHECK(l.kind == PAD, "xbox: %d", l.kind);
     /* every cut of the record, and noise: never read past it */
     for (int cut = 0; cut < (int)strlen(hex); cut += 2) {
         u8 r[600];
@@ -430,6 +455,6 @@ int main(void) {
     CHECK(!down && !o.touching && !o.keys, "clear: finger");
     extra();
     remotes();
-    printf(fails ? "%d failed\n" : "all passed\n", fails);
+    printf("%d of %d checks failed\n", fails, checks);
     return fails != 0;
 }

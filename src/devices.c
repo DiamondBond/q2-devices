@@ -11,6 +11,7 @@
  *   q2-devices [-v] [-n]
  *   -v  print every report and what it maps to
  *   -n  print only: inject nothing (a first look at a new device's reports)
+ *   -c  first let every key go and lift the finger (run's restart after a failure)
  *
  * Decoded: the Xbox One S / Xbox Wireless Controller's Classic HID reports: report 1, 16 bytes on
  * older firmware (buttons packed, as read from a 1708's log) or 17 (SDL's HIDAPI Xbox One layout);
@@ -386,9 +387,9 @@ static void out_release(struct out *o) {
     if (o->touching) wheel_lift(o);
 }
 
-/* Every key up and the finger lifted, whatever this run thinks is held: a run before it that
- * ended with a key down (a crash) leaves none stuck. The input core drops an up for a key that
- * is up. */
+/* Every key up and the finger lifted, whatever this run thinks is held: a run that ended with a
+ * key down (a crash) leaves none stuck. The input core drops an up for a key that is up. Only on a
+ * restart after a failure (-c), as it would end a press of the Q2's own key held then. */
 static void out_clear(struct out *o) {
     o->keys = (1u << NKEYS) - 1;
     keys_apply(o, 0);
@@ -425,11 +426,11 @@ static int raw_send(const struct pad *p) {
  * of their usages only Play/Pause, Play, Pause, Next and Previous are read (as the kernel's
  * hid-input maps them: Consumer 0xCD, 0xB0, 0xB1, 0xB5, 0xB6; Keyboard 0xE8, 0xEB, 0xEA). The Q2
  * has no volume key a program can press, so a remote's volume keys do nothing.
- * ponytail: Push and Pop (0xA4, 0xB4) are not followed and a field keeps 8 usages; a descriptor
- * that needs more reads some keys wrong. */
+ * ponytail: Push and Pop (0xA4, 0xB4) are not followed, and a field keeps 8 usages (the rest read
+ * as none); a descriptor that needs more misses some keys. */
 #define FIELDS 16
 struct field {
-    u8 id, array, has_min;
+    u8 id, array, has_min, cut;
     u16 page, size, count, umin, nu, u[8];
     unsigned bit;
     int lmin;
@@ -476,7 +477,8 @@ static void hid_parse(const u8 *d, int n, struct hid *h) {
             break;
         case 0x08: /* a usage; in 4 bytes it names its page */
             if (sz == 4) upage = v >> 16;
-            if (nu < 8) u[nu++] = v & 0xffff;
+            if (nu < 8) u[nu] = v & 0xffff;
+            ++nu;
             break;
         case 0x18:
             if (sz == 4) upage = v >> 16;
@@ -496,8 +498,9 @@ static void hid_parse(const u8 *d, int n, struct hid *h) {
                 struct field *f = &h->f[h->nf++];
                 f->id = (u8)id, f->array = !(v & 2), f->has_min = (u8)has_min;
                 f->page = (u16)fp, f->size = (u16)size, f->count = (u16)count;
-                f->umin = (u16)umin, f->nu = (u16)nu, f->lmin = lmin, f->bit = bits[id];
-                for (unsigned k = 0; k < nu; ++k) f->u[k] = (u16)u[k];
+                f->umin = (u16)umin, f->nu = (u16)(nu < 8 ? nu : 8), f->cut = nu > 8,
+                f->lmin = lmin, f->bit = bits[id];
+                for (unsigned k = 0; k < f->nu; ++k) f->u[k] = (u16)u[k];
             }
             if (size <= 32 && count <= 4096) bits[id] += size * count;
         }
@@ -537,8 +540,11 @@ static unsigned remote_keys(const struct hid *h, const u8 *r, int n) {
             if (f->array) {
                 long i = (long)v - f->lmin;
                 usage = f->has_min ? f->umin + i : i >= 0 && i < f->nu ? f->u[i] : -1;
-            } else if (v) {
-                usage = f->has_min ? f->umin + (long)c : f->u[c < f->nu ? c : f->nu - 1u];
+            } else if (v) { /* past its list a field repeats its last usage, if the list is whole */
+                usage = f->has_min  ? f->umin + (long)c
+                        : c < f->nu ? f->u[c]
+                        : f->cut    ? -1
+                                    : f->u[f->nu - 1];
             }
             if (usage > 0) keys |= media_key(f->page, (unsigned)usage);
         }
@@ -557,15 +563,16 @@ struct link {
     struct hid hid;
 };
 
-/* bluetoothd's cache of the device's SDP records, /mnt/data/bluetooth/<adapter>/cache/<MAC>
- * (BlueZ's store_sdp_record: "0x<handle>=<hex>" lines under [ServiceRecords]), read whole into
- * buf. Its length, or -1 with none. */
-static int sdp_cache(const u8 *mac, char *buf, int size) {
-    char m[18], pat[sizeof BT_STORE + 32];
+/* A file of bluetoothd's for the device (fmt, the MAC as its %s), read whole into buf: its length,
+ * or -1 with none. /mnt/data/bluetooth/<adapter>/cache/<MAC> holds its SDP records (BlueZ's
+ * store_sdp_record: "0x<handle>=<hex>" lines under [ServiceRecords], each a sequence of attribute
+ * IDs and values), and <adapter>/<MAC>/info its Device ID ([DeviceID] Vendor=, in decimal). */
+static int bt_file(const char *fmt, const u8 *mac, char *buf, int size) {
+    char m[18], pat[sizeof BT_STORE + 40];
     glob_t g;
     int n = -1;
     mac_text(mac, m);
-    snprintf(pat, sizeof pat, "%s/*/cache/%s", BT_STORE, m);
+    snprintf(pat, sizeof pat, fmt, m);
     if (glob(pat, 0, 0, &g)) return -1;
     FILE *f = fopen(g.gl_pathv[0], "r");
     if (f) n = (int)fread(buf, 1, (size_t)size - 1, f), fclose(f), buf[n] = 0;
@@ -632,7 +639,7 @@ static int hexval(int c) {
 static int hid_desc(const u8 *mac, u8 *out, int size) {
     static char buf[65536];
     static u8 rec[16384];
-    if (sdp_cache(mac, buf, sizeof buf) < 0) return -1;
+    if (bt_file(BT_STORE "/*/cache/%s", mac, buf, sizeof buf) < 0) return -1;
     for (char *line = buf; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : 0) {
         char *h = strchr(line, '=');
         if (strncmp(line, "0x", 2) || !h) continue;
@@ -751,15 +758,22 @@ static void link_close(struct link *l, struct out *o, const char *why) {
     out_release(o);    /* nothing stays held */
 }
 
-/* What the device is, from its descriptor: with a Gamepad or Joystick, or none cached, the Xbox
- * decoder's; with Consumer or Keyboard fields, a remote. */
+/* What the device is, from its descriptor: with a Gamepad or Joystick from Microsoft (Device ID
+ * vendor 0x045E), or none cached, the Xbox decoder's; with Consumer or Keyboard fields, a remote;
+ * another gamepad, or anything else, not read. */
 static void link_kind(struct link *l) {
     static u8 d[4096];
     static const char *name[] = { "a controller", "a remote", "not read" };
     char s[20];
     int n = hid_desc(l->mac, d, sizeof d);
     hid_parse(d, n < 0 ? 0 : n, &l->hid);
-    l->kind = n < 0 || l->hid.gamepad ? PAD : l->hid.nf ? REMOTE : NONE;
+    static char info[4096];
+    int ms = bt_file(BT_STORE "/*/%s/info", l->mac, info, sizeof info) > 0 &&
+             strstr(info, "\nVendor=1118\n");
+    l->kind = n < 0 || (l->hid.gamepad && ms) ? PAD
+              : l->hid.gamepad                ? NONE
+              : l->hid.nf                     ? REMOTE
+                                              : NONE;
     mac_text(l->mac, s);
     say("%s: %s", s, name[l->kind]);
 }
@@ -813,6 +827,7 @@ static void on_term(int sig) { quit = sig; }
 int main(int argc, char **argv) {
     struct out o;
     struct link l;
+    int clear = 0;
     memset(&o, 0, sizeof o);
     memset(&l, 0, sizeof l);
     link_reset(&l);
@@ -821,8 +836,10 @@ int main(int argc, char **argv) {
             verbose = 1;
         else if (!strcmp(argv[i], "-n"))
             dry = 1;
+        else if (!strcmp(argv[i], "-c"))
+            clear = 1;
         else
-            return say("usage: q2-devices [-v] [-n]"), 2;
+            return say("usage: q2-devices [-v] [-n] [-c]"), 2;
     }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -833,7 +850,7 @@ int main(int argc, char **argv) {
     ufd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     o.keyfd = o.wheelfd = -1;
     out_open(&o);
-    out_clear(&o);
+    if (clear) out_clear(&o);
     ertm_off();
     /* Q2 Pod starts the app when Bluetooth turns on and stops it when Bluetooth turns off. The
      * Q2's bluetoothd has no input plugin, so the HID PSMs are free; hci0 comes with rtk_hciattach,
@@ -863,8 +880,10 @@ int main(int argc, char **argv) {
             retry_at = now + RETRY_MS;
         }
         if (pend && now >= pend_at) {
+            u8 d[8];
             pend = 0;
-            if (l.ctrl < 0) {
+            /* looked up now: a link's first records are stored after its pairing's SDP search */
+            if (l.ctrl < 0 && hid_desc(pend_mac, d, sizeof d) >= 0) {
                 char s[20];
                 mac_text(pend_mac, s);
                 int c = l2_connect(pend_mac, PSM_CTRL),
@@ -928,11 +947,9 @@ int main(int argc, char **argv) {
             }
             /* 04 03 0b status handle(2) bdaddr(6) link_type enc: a new ACL link */
             if (n >= 14 && buf[0] == 4 && buf[1] == 0x03) {
-                u8 d[8];
-                int hid = hid_desc(buf + 6, d, sizeof d) >= 0;
                 mac_text(buf + 6, s);
-                say("link %s: status 0x%02x type %d%s", s, buf[3], buf[12], hid ? " (HID)" : "");
-                if (!buf[3] && buf[12] == 1 && hid && l.ctrl < 0)
+                say("link %s: status 0x%02x type %d", s, buf[3], buf[12]);
+                if (!buf[3] && buf[12] == 1 && l.ctrl < 0)
                     pend = 1, memcpy(pend_mac, buf + 6, 6), pend_at = now + CONNECT_DELAY_MS;
             }
             if (n >= 7 && buf[0] == 4 && buf[1] == 0x05) /* status handle(2) reason */

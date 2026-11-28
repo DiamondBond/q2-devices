@@ -6,10 +6,10 @@ A card app for the Shanling Q2, with no row of its own. Install it from Q2 Pod's
 
 ## Devices
 
-- **Xbox One S controllers** (model 1708) on their Bluetooth Classic firmware.
+- **Xbox One S and Xbox Wireless controllers** over Bluetooth Classic.
 - **Media remotes** that send Play/Pause, Next and Previous: Bluetooth Classic remotes, ring and steering-wheel buttons, and keyboards' media keys.
 
-Other game controllers and typing keyboards aren't read. Bluetooth LE devices can't work: the Q2's kernel has no way in for them. The Xbox Series X|S controller, and a One S updated to the LE firmware, connect over LE only.
+Other game controllers and typing keyboards aren't read. Bluetooth LE devices can't work: the Q2's kernel has no uhid, the way in for them, so a controller that connects over LE only isn't read either.
 
 ## Pairing
 
