@@ -99,6 +99,90 @@ static void record_hex(const u8 *d, int n, char *hex) {
     for (int i = 0; i < k; ++i) sprintf(hex + 2 * i, "%02X", r[i]);
 }
 
+/* A remote over a link: the report's keys down, then up. */
+static void remote_case(const char *what, const u8 *desc, int dn, const u8 *down, const u8 *up,
+                        int rn, const char *want) {
+    struct out o;
+    struct link l;
+    char s[256];
+    u8 rep[32];
+    memset(&o, 0, sizeof o);
+    link_reset(&l);
+    o.keyfd = key_pipe[1], o.wheelfd = wheel_pipe[1];
+    hid_parse(desc, dn, &l.hid);
+    l.kind = l.hid.gamepad ? PAD : l.hid.nf ? REMOTE : NONE;
+    CHECK(l.kind == REMOTE, "%s: kind %d", what, l.kind);
+    rep[0] = 0xa1;
+    memcpy(rep + 1, down, (size_t)rn);
+    report(&l, &o, rep, rn + 1, 0);
+    memcpy(rep + 1, up, (size_t)rn);
+    report(&l, &o, rep, rn + 1, 0);
+    key_log(s);
+    CHECK(!strcmp(s, want), "%s: %s", what, s);
+}
+
+static void remotes(void) {
+    /* Consumer Control, report 3: one 16-bit usage, an array (the common remote) */
+    static const u8 cc[] = { 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x15,
+                             0x00, 0x26, 0xff, 0x03, 0x19, 0x00, 0x2a, 0xff, 0x03,
+                             0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xc0 };
+    remote_case("consumer array", cc, sizeof cc, (const u8 *)"\x03\xcd\x00",
+                (const u8 *)"\x03\x00\x00", 3, "+108 -108 ");
+    remote_case("consumer next", cc, sizeof cc, (const u8 *)"\x03\xb5\x00",
+                (const u8 *)"\x03\x00\x00", 3, "+163 -163 ");
+    remote_case("consumer volume", cc, sizeof cc, (const u8 *)"\x03\xe9\x00",
+                (const u8 *)"\x03\x00\x00", 3, "");
+    remote_case("another report", cc, sizeof cc, (const u8 *)"\x04\xcd\x00",
+                (const u8 *)"\x04\x00\x00", 3, "");
+    /* a bitmap of usages, no report ID: Vol+, Vol-, Play/Pause, Next, Prev, then 3 bits pad */
+    static const u8 bm[] = { 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75,
+                             0x01, 0x95, 0x05, 0x09, 0xe9, 0x09, 0xea, 0x09, 0xcd, 0x09, 0xb5,
+                             0x09, 0xb6, 0x81, 0x02, 0x95, 0x03, 0x81, 0x01, 0xc0 };
+    remote_case("bitmap prev", bm, sizeof bm, (const u8 *)"\x10", (const u8 *)"\x00", 1,
+                "+165 -165 ");
+    remote_case("bitmap play+next", bm, sizeof bm, (const u8 *)"\x0c", (const u8 *)"\x00", 1,
+                "+108 +163 -108 -163 ");
+    /* the same, in 4-byte usages naming their page under a Generic Desktop page */
+    static const u8 ext[] = { 0x05, 0x01, 0x0b, 0x01, 0x00, 0x0c, 0x00, 0xa1, 0x01, 0x15,
+                              0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x0b, 0xcd, 0x00,
+                              0x0c, 0x00, 0x81, 0x02, 0x95, 0x07, 0x81, 0x01, 0xc0 };
+    remote_case("extended usage", ext, sizeof ext, (const u8 *)"\x01", (const u8 *)"\x00", 1,
+                "+108 -108 ");
+    /* a keyboard (the boot layout) sending its media keys */
+    static const u8 kb[] = { 0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7,
+                             0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01,
+                             0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xff,
+                             0x00, 0x05, 0x07, 0x19, 0x00, 0x2a, 0xff, 0x00, 0x81, 0x00, 0xc0 };
+    remote_case("keyboard next", kb, sizeof kb, (const u8 *)"\x00\x00\xeb\x00\x00\x00\x00\x00",
+                (const u8 *)"\0\0\0\0\0\0\0\0", 8, "+163 -163 ");
+    remote_case("keyboard play", kb, sizeof kb, (const u8 *)"\x02\x00\x04\xe8\x00\x00\x00\x00",
+                (const u8 *)"\0\0\0\0\0\0\0\0", 8, "+108 -108 ");
+    /* a controller's descriptor (a Gamepad, and a Consumer report for its Xbox button) */
+    static const u8 gp[] = { 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0xc0,
+                             0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02, 0x0a,
+                             0x23, 0x02, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0xc0 };
+    struct hid h;
+    hid_parse(gp, sizeof gp, &h);
+    CHECK(h.gamepad, "gamepad");
+    static const u8 mouse[] = { 0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x75,
+                                0x08, 0x95, 0x03, 0x81, 0x06, 0xc0 };
+    hid_parse(mouse, sizeof mouse, &h);
+    CHECK(!h.gamepad && !h.nf, "mouse");
+    /* every cut and noise, descriptors and reports, under ASan: never past their ends */
+    srand(2);
+    for (int i = 0; i < 50000; ++i) {
+        int dn = rand() % 48, rn = rand() % 12;
+        const u8 *base = i % 2 ? kb : cc;
+        int bn = i % 2 ? (int)sizeof kb : (int)sizeof cc;
+        u8 *d = malloc((size_t)dn + 1), *r = malloc((size_t)rn + 1);
+        for (int j = 0; j < dn; ++j) d[j] = j < bn && rand() % 4 ? base[j] : (u8)rand();
+        for (int j = 0; j < rn; ++j) r[j] = (u8)rand();
+        hid_parse(d, dn, &h);
+        remote_keys(&h, r, rn);
+        free(d), free(r);
+    }
+}
+
 static void extra(void) {
     /* ERTM: off while the app runs, the old value back at its end, kept over a crash */
     put(ERTM_PARAM, "N");
@@ -130,6 +214,19 @@ static void extra(void) {
     put(BT_STORE "/AA:BB:CC:DD:EE:FF/cache/11:22:33:44:55:66",
         "[ServiceRecords]\n0x00010000=3509090000090001350319110A\n");
     CHECK(hid_desc(mac, d, sizeof d) == -1, "no HID record");
+    /* a link's kind from the cache: a remote's descriptor; none cached is the Xbox decoder's */
+    static const u8 cc[] = { 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x19, 0x00, 0x2a,
+                             0xff, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xc0 };
+    struct link l;
+    record_hex(cc, sizeof cc, hex);
+    snprintf(file, sizeof file, "[ServiceRecords]\n0x00010001=%s\n", hex);
+    put(BT_STORE "/AA:BB:CC:DD:EE:FF/cache/11:22:33:44:55:66", file);
+    memcpy(l.mac, mac, 6);
+    link_kind(&l);
+    CHECK(l.kind == REMOTE, "kind: %d", l.kind);
+    memcpy(l.mac, other, 6);
+    link_kind(&l);
+    CHECK(l.kind == PAD, "kind uncached: %d", l.kind);
     /* every cut of the record, and noise: never read past it */
     for (int cut = 0; cut < (int)strlen(hex); cut += 2) {
         u8 r[600];
@@ -332,6 +429,7 @@ int main(void) {
     fw_ticks(&down, &x0, &acc);
     CHECK(!down && !o.touching && !o.keys, "clear: finger");
     extra();
+    remotes();
     printf(fails ? "%d failed\n" : "all passed\n", fails);
     return fails != 0;
 }
