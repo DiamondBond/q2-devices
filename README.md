@@ -40,8 +40,7 @@ A button held is the Q2's button held, so a long press does what it does on the 
 
 - One device at a time: a second that connects takes the first's place.
 - Bluetooth Classic only (above).
-- While Devices runs, the Q2's Bluetooth uses L2CAP's basic mode on every link (`disable_ertm` on), as an Xbox controller drops the link when it is offered the enhanced mode. Devices puts the setting back when it stops; a restart of the Q2 does too. Headphones and phones play as before.
-- While Devices runs, ERTM is off for every Bluetooth link, so a phone or car may lose AVRCP browsing (track info, play controls and audio are unaffected). It comes back when Bluetooth is turned off or Devices is removed.
+- While Devices runs, the Q2's Bluetooth uses L2CAP's basic mode on every link (`disable_ertm` on), as an Xbox controller drops the link when it is offered the enhanced mode. Headphones and phones play as before, but a phone or car may lose AVRCP browsing; track info, play controls and audio are unaffected. Devices puts the setting back when it stops, and a restart of the Q2 does too.
 - Only a device paired with the Q2 is read.
 - Devices reads a remote's buttons from the layout the remote describes when it pairs, as the Q2 keeps it. A remote paired before Devices was installed works too.
 
