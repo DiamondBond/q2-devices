@@ -235,7 +235,9 @@ static void gamepads(void) {
     CHECK(!strcmp(s, "+116 +163 -116 -163 "), "gamepad keys: %s", s);
     /* its line, by the Name= in its info: button 1 B, 2 none, 3 A, the rest as before (8 Menu,
      * 12 none) */
-    put(BUTTONS_FILE, "Other Pad=Xbox\r\nTest Pad=B - A\r\n");
+    if (system("mkdir -p " DIR "/.q2/apps/devices")) exit(1);
+    setenv("Q2_APP_DIR", DIR "/.q2/apps/devices", 1);
+    put(DIR "/.q2/apps/devices/buttons", "Other Pad=Xbox\r\nTest Pad=B - A\r\n");
     u8 mac[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };
     record_hex(pad_desc, sizeof pad_desc, hex);
     snprintf(file, sizeof file, "[ServiceRecords]\n0x00010001=%s\n", hex);
@@ -540,6 +542,7 @@ int main(void) {
     extra();
     remotes();
     gamepads();
+    unsetenv("Q2_APP_DIR");
     printf("%d of %d checks failed\n", fails, checks);
     return fails != 0;
 }

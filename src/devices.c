@@ -610,7 +610,10 @@ static void bind_read(const char *info, struct hid *h) {
     static char buf[4096];
     const char *nm = strstr(info, "\nName=");
     char key[260], *at;
-    FILE *f = nm ? fopen(BUTTONS_FILE, "r") : 0;
+    const char *dir = getenv("Q2_APP_DIR");
+    char path[256];
+    if (dir && *dir && snprintf(path, sizeof path, "%s/buttons", dir) >= (int)sizeof path) return;
+    FILE *f = nm ? fopen(dir && *dir ? path : BUTTONS_FILE, "r") : 0;
     if (!f) return;
     buf[0] = '\n';
     buf[1 + fread(buf + 1, 1, sizeof buf - 2, f)] = 0;

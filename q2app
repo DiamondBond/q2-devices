@@ -3,3 +3,4 @@ bt=1
 root=1
 hidden=1
 wifi=0
+relocatable=1

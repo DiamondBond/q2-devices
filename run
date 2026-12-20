@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installed as /mnt/mmc/.devices/run. Q2 Pod runs it when Bluetooth turns on (q2app's bt=1) and
+# Installed as run in the app folder. Q2 Pod runs it when Bluetooth turns on (q2app's bt=1) and
 # stops it with a TERM to the loop's pid in /tmp/q2-devices when Bluetooth turns off. The app runs
 # from /tmp, never the card: it and this launcher are copied there first and the card's copy of
 # this script is left at once (exec), so nothing keeps the card busy and USB storage can always
@@ -10,7 +10,8 @@ pid=/tmp/q2-devices
 ertm=/sys/module/bluetooth/parameters/disable_ertm
 if [ "$1" != --loop ]; then
     [ -f $pid ] && kill -0 "$(cat $pid)" 2>/dev/null && exit 0
-    dir=$(cd "$(dirname "$0")" && pwd)
+    dir=${Q2_APP_DIR:-$(cd "$(dirname "$0")" && pwd)}
+    [ -n "$dir" ] || exit 1
     rm -f /tmp/q2-devices.bin /tmp/q2-devices.run
     cp "$dir/q2-devices" /tmp/q2-devices.bin && chmod 755 /tmp/q2-devices.bin || exit 1
     cp "$0" /tmp/q2-devices.run || exit 1
