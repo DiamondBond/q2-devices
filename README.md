@@ -41,7 +41,7 @@ A button held is the Q2's button held, so a long press does what it does on the 
 
 ## A gamepad's buttons
 
-`.devices/buttons` on the card sets another gamepad's buttons: a line for each gamepad, its name as the Bluetooth list shows it, `=`, then what its buttons 1, 2, 3 and on are, each one of `A B X Y LB RB View Menu Xbox LS RS Up Down Left Right`, or `-` for none. Buttons after the line's last word keep their places above. Devices reads the line when the gamepad connects, and an update leaves the file.
+To set up another gamepad, edit `.q2/apps/devices/buttons` on the card. If Q2 Pod hasn’t moved Devices yet, use `.devices/buttons`. Write one line per gamepad with its name as the Bluetooth list shows it, `=`, then the buttons in order, each one of `A B X Y LB RB View Menu Xbox LS RS Up Down Left Right`, or `-` for none. Buttons after the line's last word keep their places above. Devices reads the line when the gamepad connects, and an update leaves the file.
 
 ```
 Bluetooth Gamepad=B A Y X LB RB - - View Menu LS RS Xbox
