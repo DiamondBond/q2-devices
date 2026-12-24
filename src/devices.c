@@ -1,4 +1,5 @@
-/* q2-devices: Bluetooth Classic HID devices as the Q2's own wheel and buttons.
+/* q2-devices: Bluetooth Classic HID devices, and Bluetooth LE and USB keyboards, as the Q2's own
+ * wheel and buttons.
  *
  * The Q2's kernel has HIDP and hid-input but no hid-generic, and its bluetoothd no input plugin,
  * so a controller links and nothing reads it. This app is the HID host itself: it holds the two
@@ -48,12 +49,19 @@
 #define STICK_OFF 0x3800      /* and back under this lets it go */
 #define CONNECT_DELAY_MS 1500 /* after a link, the device's own channels first */
 #define RETRY_MS 3000         /* the HID PSMs and hci0, while missing */
+#define HELD_MS 500           /* a held key's snapshot again, for the app that reads the keyboard */
 #define SEEN_MS 2000          /* SEEN's touch, while a game reads the controller */
 #ifndef SEEN
 #define SEEN "/tmp/q2-addon.seen"
 #endif
 #ifndef PAD_SOCK
 #define PAD_SOCK "/tmp/q2-devices.pad"
+#endif
+#ifndef KEYBOARD_SOCK
+#define KEYBOARD_SOCK "/tmp/q2-devices.keyboard"
+#endif
+#ifndef PASSKEY_FILE
+#define PASSKEY_FILE "/tmp/q2-devices.passkey" /* the code to type on a keyboard being paired */
 #endif
 #ifndef CONFIG_INI
 #define CONFIG_INI "/mnt/data/config.ini"
@@ -434,25 +442,31 @@ static int raw_send(const struct pad *p) {
  * has no volume key a program can press, so a remote's volume keys do nothing. After a Gamepad or
  * Joystick collection opens, the Generic Desktop (1), Simulation (2) and Button (9) pages' fields
  * are kept too, for pad_read.
- * ponytail: Push and Pop (0xA4, 0xB4) are not followed, and a field keeps 8 usages (the rest read
- * as none); a descriptor that needs more misses some keys. */
-#define FIELDS 16
+ * ponytail: a field keeps USAGES usages (the rest read as none); a descriptor that needs more
+ * misses some keys. */
+#define FIELDS 48
+#define USAGES 24
 struct field {
     u8 id, array, has_min, cut;
-    u16 page, size, count, umin, nu, u[8];
+    u16 page, size, count, umin, umax, nu, u[USAGES];
     unsigned bit;
     int lmin, lmax;
 };
 struct hid {
-    int ids, gamepad, nf;
+    int ids, gamepad, keyboard, nf, insize; /* the longest input report, bytes with its ID */
     unsigned bind[32]; /* a gamepad's Button k is bind[k - 1] of the pad's buttons */
     struct field f[FIELDS];
 };
 
 static void hid_parse(const u8 *d, int n, struct hid *h) {
     static unsigned bits[256]; /* each report's bits so far */
-    unsigned page = 0, upage = 0, size = 0, count = 0, umin = 0, nu = 0, u[8], id = 0;
-    int lmin = 0, lmax = 0, has_min = 0;
+    unsigned page = 0, upage = 0, size = 0, count = 0, umin = 0, umax = 0, nu = 0, u[USAGES],
+             id = 0;
+    int lmin = 0, lmax = 0, has_min = 0, depth = 0;
+    struct {
+        unsigned page, size, count, id;
+        int lmin, lmax;
+    } stack[4]; /* Push's */
     memset(h, 0, sizeof *h);
     memset(bits, 0, sizeof bits);
     memcpy(h->bind, packed, sizeof packed);
@@ -488,35 +502,52 @@ static void hid_parse(const u8 *d, int n, struct hid *h) {
         case 0x84:
             id = v & 0xff, h->ids = 1;
             break;
+        case 0xa4: /* Push, Pop */
+            if (depth < 4)
+                stack[depth].page = page, stack[depth].size = size, stack[depth].count = count,
+                stack[depth].id = id, stack[depth].lmin = lmin, stack[depth].lmax = lmax;
+            ++depth;
+            break;
+        case 0xb4:
+            if (depth && --depth < 4)
+                page = stack[depth].page, size = stack[depth].size, count = stack[depth].count,
+                id = stack[depth].id, lmin = stack[depth].lmin, lmax = stack[depth].lmax;
+            break;
         case 0x08: /* a usage; in 4 bytes it names its page */
             if (sz == 4) upage = v >> 16;
-            if (nu < 8) u[nu] = v & 0xffff;
+            if (nu < USAGES) u[nu] = v & 0xffff;
             ++nu;
             break;
         case 0x18:
             if (sz == 4) upage = v >> 16;
-            umin = v & 0xffff, has_min = 1;
+            umin = v & 0xffff, umax = 0xffff, has_min = 1;
             break;
         case 0x28:
-            break; /* Usage Maximum: the count bounds a field */
+            umax = v & 0xffff;
+            break;
         case 0xa0: /* a collection: an application Gamepad or Joystick is a controller */
             if (v == 1 && (upage ? upage : page) == 1 && nu && (u[0] == 4 || u[0] == 5))
                 h->gamepad = 1;
+            if (v == 1 && (upage ? upage : page) == 1 && nu &&
+                (u[0] == 6 || u[0] == 7)) /* Keyboard, Keypad */
+                h->keyboard = 1;
             nu = upage = has_min = 0;
             break;
         case 0x80: { /* Input */
             unsigned fp = upage ? upage : page;
             int pad = h->gamepad && (fp == 1 || fp == 2 || fp == 9);
             if ((fp == 0x0c || fp == 7 || pad) && !(v & 1) && size && size <= 16 && count &&
-                h->nf < FIELDS && (nu || has_min)) {
+                count <= 4096 && h->nf < FIELDS && (nu || has_min)) {
                 struct field *f = &h->f[h->nf++];
                 f->id = (u8)id, f->array = !(v & 2), f->has_min = (u8)has_min;
                 f->page = (u16)fp, f->size = (u16)size, f->count = (u16)count;
-                f->umin = (u16)umin, f->nu = (u16)(nu < 8 ? nu : 8), f->cut = nu > 8,
-                f->lmin = lmin, f->lmax = lmax, f->bit = bits[id];
+                f->umin = (u16)umin, f->umax = (u16)umax, f->nu = (u16)(nu < USAGES ? nu : USAGES),
+                f->cut = nu > USAGES, f->lmin = lmin, f->lmax = lmax, f->bit = bits[id];
                 for (unsigned k = 0; k < f->nu; ++k) f->u[k] = (u16)u[k];
             }
             if (size <= 32 && count <= 4096) bits[id] += size * count;
+            int bytes = (int)((bits[id] + 7) / 8) + h->ids;
+            if (bytes > h->insize) h->insize = bytes;
         }
             /* fall through */
         case 0x90: /* Output, Feature: their locals end too */
@@ -633,13 +664,15 @@ static void bind_read(const char *info, struct hid *h) {
 /* ---- Bluetooth ---- */
 
 /* a link's kind: an Xbox controller, a remote, a device not read, another gamepad */
-enum { PAD, REMOTE, NONE, GAMEPAD };
+enum { PAD, REMOTE, NONE, GAMEPAD, KEYBOARD };
 
 struct link {
     int ctrl, intr, sx, sy, kind;
     u8 mac[6];
     struct pad pad;
     struct hid hid;
+    u8 keyboard_reports[256][32];
+    unsigned keyboard_media[256];
 };
 
 /* A file of bluetoothd's for the device (fmt, the MAC as its %s), read whole into buf: its length,
@@ -813,7 +846,7 @@ static int hci_open(void) {
     struct sockaddr_hci a = { AF_BT, 0, 0 };
     struct hci_filter f;
     memset(&f, 0, sizeof f);
-    f.type_mask = 1u << 4;                     /* events */
+    f.type_mask = 1u << 1 | 1u << 4;           /* commands (a PIN's reply) and events */
     f.event_mask[0] = 1u << 0x03 | 1u << 0x05; /* Connection Complete, Disconnection Complete */
     int fd = socket(AF_BT, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
     if (fd < 0) return -1;
@@ -824,7 +857,233 @@ static int hci_open(void) {
     return fd;
 }
 
+/* A keyboard is paired by typing a code on it, which the Q2's pairing dialog doesn't show: it knows
+ * only a code to compare. mgmt, the kernel's Bluetooth management channel, tells it, for Classic
+ * and LE alike (Passkey Notification); the PIN of a keyboard older than Bluetooth 2.1 is made by
+ * bluetoothd and seen in the HCI command that answers with it. Each reads packet b, n bytes: 1 with
+ * the code in code, 2 when a pairing or its link ended, else 0. */
+static int hci_code(const u8 *b, int n, char code[17]) {
+    if (n < 11 || b[0] != 1 || b[1] != 0x0d || b[2] != 0x04) return 0; /* PIN Code Request Reply */
+    int len = b[10];
+    if (len < 1 || len > 16 || n < 11 + len) return 0;
+    for (int i = 0; i < len; ++i)
+        if (b[11 + i] < '0' || b[11 + i] > '9') return 0;
+    memcpy(code, b + 11, (size_t)len);
+    code[len] = 0;
+    return 1;
+}
+static int mgmt_code(const u8 *b, int n, char code[17]) { /* event, index, length, then its own */
+    if (n < 6 || le16(b + 2)) return 0;                   /* hci0's */
+    unsigned e = le16(b);
+    if (e == 0x17 && n >= 17) {
+        unsigned v = b[13] | b[14] << 8 | b[15] << 16 | (unsigned)b[16] << 24;
+        if (v > 999999) return 0;
+        snprintf(code, 17, "%06u", v);
+        return 1;
+    }
+    /* New Link Key, New Long Term Key, Device Disconnected, Authentication Failed */
+    return e == 0x09 || e == 0x0a || e == 0x0c || e == 0x11 ? 2 : 0;
+}
+
+/* The code into PASSKEY_FILE, whole (a temporary file renamed) and root's alone, for the screen
+ * that shows it; 0 takes it away. */
+static void passkey_put(const char *code) {
+    static const char tmp[] = PASSKEY_FILE ".tmp";
+    if (!code) {
+        unlink(PASSKEY_FILE);
+        return;
+    }
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    size_t n = strlen(code);
+    int ok = fd >= 0 && write(fd, code, n) == (ssize_t)n;
+    if (fd >= 0) close(fd);
+    if (!ok || rename(tmp, PASSKEY_FILE)) unlink(tmp), say("can't write the pairing code");
+}
+
+static void passkey_seen(int what, const char *code) {
+    static char last[17];
+    if (what == 2) last[0] = 0, passkey_put(0);
+    if (what != 1 || !strcmp(last, code)) return; /* mgmt says it again at each digit typed */
+    strcpy(last, code);
+    passkey_put(code);
+    say("pairing code to type: %s", code);
+}
+
+/* mgmt, and the paired LE keyboards it is asked to connect whenever they are there. The kernel
+ * scans for them while they are away, as it does on any Linux. */
+#define AUTOS 8
+static int mgmt = -1;
+static struct {
+    u8 addr[7]; /* its type, 1 public or 2 random, last */
+    int kept;
+} autos[AUTOS];
+
+static int mgmt_open(void) {
+    struct sockaddr_hci a = { AF_BT, 0xffff, 3 }; /* no one adapter, the control channel */
+    int fd = socket(AF_BT, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_HCI);
+    if (fd >= 0 && bind(fd, (void *)&a, sizeof a)) close(fd), fd = -1;
+    return fd;
+}
+
+/* 0x33 Add Device, 0x34 Remove Device: 1 when the kernel took it */
+static int mgmt_device(int op, const u8 addr[7]) {
+    u8 m[14] = { (u8)op, 0, 0, 0, op == 0x33 ? 8 : 7 };
+    memcpy(m + 6, addr, 7);
+    m[13] = 2; /* connect it */
+    size_t n = op == 0x33 ? 14 : 13;
+    return dry || (mgmt >= 0 && write(mgmt, m, n) == (ssize_t)n);
+}
+
+/* The paired keyboards, as a listing finds them: first with no address, then each, then _end drops
+ * those no longer there. */
+static void mgmt_auto(const char *mac, int random) {
+    unsigned b[6];
+    u8 a[7];
+    int slot = -1;
+    if (!mac) {
+        for (int i = 0; i < AUTOS; ++i) autos[i].kept = 0;
+        return;
+    }
+    if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x", b, b + 1, b + 2, b + 3, b + 4, b + 5) != 6) return;
+    for (int i = 0; i < 6; ++i) a[i] = (u8)b[5 - i];
+    a[6] = random ? 2 : 1;
+    for (int i = AUTOS; i--;) {
+        if (!memcmp(autos[i].addr, a, 7)) {
+            autos[i].kept = 1;
+            return;
+        }
+        if (!autos[i].addr[6]) slot = i;
+    }
+    if (slot < 0) return;
+    if (!mgmt_device(0x33, a)) { /* asked again at the next listing */
+        say("LE keyboard: the kernel won't connect it by itself");
+        return;
+    }
+    memcpy(autos[slot].addr, a, 7), autos[slot].kept = 1;
+}
+static void mgmt_auto_end(void) {
+    for (int i = 0; i < AUTOS; ++i)
+        if (autos[i].addr[6] && !autos[i].kept)
+            mgmt_device(0x34, autos[i].addr), autos[i].addr[6] = 0;
+}
+static void mgmt_auto_clear(void) { /* bluetoothd's start forgets them all itself */
+    memset(autos, 0, sizeof autos);
+}
+
+static void mgmt_read(void) {
+    u8 b[1100];
+    char code[17];
+    ssize_t n;
+    while (mgmt >= 0 && (n = read(mgmt, b, sizeof b)) > 0)
+        passkey_seen(mgmt_code(b, (int)n, code), code);
+}
+
+/* Full HID usage bitmap, including modifiers, across independent report IDs.
+ * Reject short reports and rollover errors without losing the last valid state. */
+static int keyboard_read(struct link *l, const u8 *r, int n, u8 keys[32], unsigned *media) {
+    unsigned id = 0, v;
+    if (l->hid.ids) {
+        if (n < 1) return 0;
+        id = *r++, --n;
+    }
+    u8 next[32] = { 0 };
+    unsigned m = 0;
+    int got = 0;
+    for (const struct field *f = l->hid.f; f < l->hid.f + l->hid.nf; ++f) {
+        if (f->id != id || (f->page != 7 && f->page != 0x0c)) continue;
+        if (f->bit + (unsigned)f->size * f->count > (unsigned)n * 8) return 0;
+        got = 1;
+        for (unsigned c = 0; c < f->count; ++c) {
+            long u = field_get(f, r, n, c, &v);
+            if (u <= 0 || (!f->array && !v)) continue;
+            if (f->has_min && (u < f->umin || u > f->umax)) continue;
+            if (f->page == 7 && u <= 3) return 0;
+            if (f->page == 7 && u < 256) next[u / 8] |= 1u << (u % 8);
+            m |= media_key(f->page, (unsigned)u);
+            if (f->page == 0x0c && (u == 0x223 || u == 0x224)) m |= K_RETURN; /* Home, Back */
+        }
+    }
+    if (!got) return 0;
+    memcpy(l->keyboard_reports[id], next, sizeof next);
+    l->keyboard_media[id] = m;
+    memset(keys, 0, 32);
+    *media = 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        *media |= l->keyboard_media[i];
+        for (unsigned j = 0; j < 32; ++j) keys[j] |= l->keyboard_reports[i][j];
+    }
+    return 1;
+}
+
+/* HOGP Report characteristics omit the report ID from their value. The
+ * Report Reference descriptor supplies the ID and type separately. Normalize
+ * input reports for the shared Classic decoder without changing its state on
+ * malformed notifications. A transport must verify the peer is bonded first. */
+static int keyboard_gatt_read(struct link *l, unsigned id, unsigned type, const u8 *value, int n,
+                              u8 keys[32], unsigned *media) {
+    u8 framed[256];
+    if (type != 1 || id > 255 || !value || n <= 0 || n > 255 || (l->hid.ids ? !id : id != 0))
+        return 0;
+    if (!l->hid.ids) return keyboard_read(l, value, n, keys, media);
+    framed[0] = (u8)id;
+    memcpy(framed + 1, value, (size_t)n);
+    return keyboard_read(l, framed, n + 1, keys, media);
+}
+
+static int keyboard_down(const u8 keys[32], unsigned u) {
+    return !!(keys[u / 8] & (1u << (u % 8)));
+}
+
+/* A client receives complete state, not deltas, so a dropped datagram can
+ * be recovered on the next report. HID usage page 7, bytes in ascending order. */
+static int keyboard_send(const u8 keys[32]) {
+    struct sockaddr_un a = { AF_UNIX, KEYBOARD_SOCK };
+    char line[68];
+    static const char hex[] = "0123456789abcdef";
+    if (ufd < 0 || dry) return 0;
+    line[0] = 'k', line[1] = ' ';
+    for (unsigned i = 0; i < 32; ++i) {
+        line[2 + i * 2] = hex[keys[i] >> 4];
+        line[3 + i * 2] = hex[keys[i] & 15];
+    }
+    line[66] = '\n';
+    if (sendto(ufd, line, 67, MSG_DONTWAIT, (void *)&a, sizeof a) == 67) return 1;
+    return errno == EAGAIN || errno == ENOBUFS;
+}
+
+static void keyboard_map(const u8 keys[32], unsigned media, struct want *w) {
+    int up = keyboard_down(keys, 0x52) || keyboard_down(keys, 0x4b);
+    int down = keyboard_down(keys, 0x51) || keyboard_down(keys, 0x4e);
+    w->wheel = down - up;
+    w->keys = media;
+    if (keyboard_down(keys, 0x28) || keyboard_down(keys, 0x58)) w->keys |= K_CENTRE;
+    if (keyboard_down(keys, 0x29) || keyboard_down(keys, 0x2a)) w->keys |= K_RETURN;
+    if (keyboard_down(keys, 0x2c)) w->keys |= K_PLAY;
+    if (keyboard_down(keys, 0x50)) w->keys |= K_PREV;
+    if (keyboard_down(keys, 0x4f)) w->keys |= K_NEXT;
+}
+
+/* Where keys come from: the Classic keyboard, and each HID service or interface of the LE and the
+ * USB one. They add up, as keyboards on one computer do. */
+#define KB_PARTS 4
+enum { KB_CLASSIC, KB_LE, KB_USB = KB_LE + KB_PARTS, KB_FROM = KB_USB + KB_PARTS };
+/* The keys held now, those let go of by a change of reader, and who reads them. */
+static struct {
+    struct {
+        u8 keys[32];
+        unsigned media;
+        int linked;
+    } from[KB_FROM];
+    u8 keys[32], mask[32];
+    int app;
+    long sent_at, seen_at;
+} kbd;
+static void keyboard_drop(struct out *o, int from, long now);
+
 static void link_reset(struct link *l) {
+    memset(l->keyboard_reports, 0, sizeof l->keyboard_reports);
+    memset(l->keyboard_media, 0, sizeof l->keyboard_media);
     l->ctrl = l->intr = -1;
     memset(&l->pad, 0, sizeof l->pad);
     l->pad.lx = l->pad.ly = l->pad.rx = l->pad.ry = 0x8000; /* sticks centred until a report */
@@ -837,9 +1096,11 @@ static void link_close(struct link *l, struct out *o, const char *why) {
     if (l->ctrl >= 0 || l->intr >= 0) say("%s gone (%s)", s, why);
     if (l->ctrl >= 0) close(l->ctrl);
     if (l->intr >= 0) close(l->intr);
+    if (l->kind == KEYBOARD) keyboard_drop(o, KB_CLASSIC, now_ms());
     link_reset(l);
     raw_send(&l->pad); /* a reading game lets go too */
     out_release(o);    /* nothing stays held */
+    o->raw = 0;
 }
 
 /* Whether the device is bonded: bluetoothd keeps a [LinkKey] in its info file. Only a bonded
@@ -858,23 +1119,111 @@ static int bonded(const u8 *mac) {
 static void link_kind(struct link *l) {
     static u8 d[4096];
     static char info[4096];
-    static const char *name[] = { "a controller", "a remote", "not read", "a gamepad" };
+    static const char *name[] = { "a controller", "a remote", "not read", "a gamepad",
+                                  "a keyboard" };
     char s[20];
     int n = hid_desc(l->mac, d, sizeof d);
     hid_parse(d, n < 0 ? 0 : n, &l->hid);
     if (bt_file(BT_STORE "/*/%s/info", l->mac, info, sizeof info) < 0) info[0] = 0;
     int ms = strstr(info, "\nVendor=1118\n") != 0, id = strstr(info, "[DeviceID]") != 0;
-    l->kind = n < 0            ? (ms || !id ? PAD : NONE)
-              : l->hid.gamepad ? (ms ? PAD : GAMEPAD)
-              : l->hid.nf      ? REMOTE
-                               : NONE;
+    l->kind = n < 0             ? (ms || !id ? PAD : NONE)
+              : l->hid.gamepad  ? (ms ? PAD : GAMEPAD)
+              : l->hid.keyboard ? KEYBOARD
+              : l->hid.nf       ? REMOTE
+                                : NONE;
     if (l->kind == GAMEPAD) bind_read(info, &l->hid);
     mac_text(l->mac, s);
     say("%s: %s", s, name[l->kind]);
 }
 
+/* An app that binds KEYBOARD_SOCK reads the keys; with none, they are the Q2's controls.
+ * A key held while the reader changes belongs to neither until it is let go: the Enter that opens
+ * an app isn't typed in it, nor the Escape that closes one Return in the menu under it. */
+static void keyboard_route(struct out *o, long now) {
+    struct want w;
+    u8 keys[32] = { 0 }, shown[32], send[32];
+    unsigned media = 0;
+    for (int f = 0; f < KB_FROM; ++f) {
+        for (int i = 0; i < 32; ++i) keys[i] |= kbd.from[f].keys[i];
+        media |= kbd.from[f].media;
+    }
+    for (int i = 0; i < 32; ++i) {
+        kbd.mask[i] &= keys[i];
+        shown[i] = keys[i] & ~kbd.mask[i];
+        /* sending is what finds an app: a new one must not see the keys held before it */
+        send[i] = shown[i] & ~(kbd.app ? 0 : kbd.keys[i]);
+    }
+    int app = keyboard_send(send);
+    if (app != kbd.app) {
+        for (int i = 0; i < 32; ++i) {
+            kbd.mask[i] |= kbd.keys[i] & keys[i];
+            shown[i] = keys[i] & ~kbd.mask[i];
+        }
+        kbd.app = app;
+        say(app ? "an app reads the keyboard"
+                : "no app reads the keyboard: driving the Q2's controls");
+    }
+    memcpy(kbd.keys, keys, 32);
+    if (app) {
+        if (!o->raw) out_release(o), o->raw = 1;
+        kbd.sent_at = now;
+        if (!kbd.seen_at || now - kbd.seen_at >= SEEN_MS) file_put(SEEN, "1"), kbd.seen_at = now;
+        keys_apply(o, media);
+        wheel_want(o, 0, now);
+        return;
+    }
+    if (o->raw) out_release(o), o->raw = 0;
+    keyboard_map(shown, media, &w);
+    keys_apply(o, w.keys);
+    wheel_want(o, w.wheel, now);
+}
+
+static void keyboard_output(struct out *o, int from, const u8 keys[32], unsigned media, long now) {
+    if (dry) return;
+    if (!kbd.from[from].linked) kbd.from[from].linked = 1, say("first keyboard report");
+    out_open(o);
+    memcpy(kbd.from[from].keys, keys, 32);
+    kbd.from[from].media = media;
+    keyboard_route(o, now);
+}
+
+/* That keyboard went: its keys are let go. */
+static void keyboard_drop(struct out *o, int from, long now) {
+    if (!kbd.from[from].linked) return;
+    memset(&kbd.from[from], 0, sizeof kbd.from[from]);
+    keyboard_route(o, now);
+    for (int f = 0; f < KB_FROM; ++f)
+        if (kbd.from[f].linked) return;
+    out_release(o), o->raw = 0;
+    memset(&kbd, 0, sizeof kbd);
+}
+
+/* A keyboard reports changes alone, and an app lets go of keys it hears nothing of (q2_keyboard.h:
+ * 1.5 s), so a held key's snapshot is sent again. The ms until the next, or -1 with none due. */
+static int keyboard_tick(struct out *o, long now) {
+    static const u8 none[32];
+    if (!kbd.app || !memcmp(kbd.keys, none, 32)) return -1;
+    if (now - kbd.sent_at >= HELD_MS) {
+        keyboard_route(o, now);
+        if (!kbd.app) return -1;
+    }
+    return (int)(kbd.sent_at + HELD_MS - now);
+}
+
 static void report(struct link *l, struct out *o, const u8 *buf, int n, long now) {
     if (n < 2 || buf[0] != 0xa1) return; /* DATA | Input */
+    if (l->kind == KEYBOARD) {
+        u8 keys[32];
+        unsigned media;
+        if (!keyboard_read(l, buf + 1, n - 1, keys, &media)) {
+            if (verbose || dry) say("keyboard report ignored (%d bytes)", n - 1);
+            return;
+        }
+        if (verbose || dry) say("keyboard report accepted (%d bytes), media %x", n - 1, media);
+        if (dry) return;
+        keyboard_output(o, KB_CLASSIC, keys, media, now);
+        return;
+    }
     /* a remote presses its keys, held as it holds them; no game feed */
     if (l->kind == REMOTE || l->kind == NONE) {
         unsigned k = l->kind == REMOTE ? remote_keys(&l->hid, buf + 1, n - 1) : 0;
@@ -918,6 +1267,9 @@ static void report(struct link *l, struct out *o, const u8 *buf, int n, long now
     wheel_want(o, w.wheel, now);
 }
 
+#include "keyboard-le.h"
+#include "keyboard-usb.h"
+
 #ifndef NO_MAIN
 static void on_term(int sig) { quit = sig; }
 
@@ -949,6 +1301,7 @@ int main(int argc, char **argv) {
     out_open(&o);
     if (clear) out_clear(&o);
     ertm_off();
+    passkey_put(0); /* a run that crashed may have left one */
     /* Q2 Pod starts the app when Bluetooth turns on and stops it when Bluetooth turns off. The
      * Q2's bluetoothd has no input plugin, so the HID PSMs are free; hci0 comes with rtk_hciattach,
      * maybe after the start: both are retried until there. */
@@ -963,6 +1316,7 @@ int main(int argc, char **argv) {
     while (!quit) {
         long now = now_ms();
         if ((lc < 0 || li < 0 || hci < 0) && now >= retry_at) {
+            if (mgmt < 0) mgmt = mgmt_open();
             if (lc < 0) lc = l2_listen(PSM_CTRL);
             if (li < 0) li = l2_listen(PSM_INTR);
             if (lc == -2 || li == -2) {
@@ -992,7 +1346,11 @@ int main(int argc, char **argv) {
                     close(c);
             }
         }
+        mgmt_read();
+        int due[] = { le_poll(&o, now), usb_poll(&o, now), keyboard_tick(&o, now) };
         int wait = wheel_run(&o, now);
+        for (int i = 0; i < 3; ++i)
+            if (due[i] >= 0 && (wait < 0 || due[i] < wait)) wait = due[i];
         if (lc < 0 || li < 0 || hci < 0) {
             long t = retry_at - now;
             if (wait < 0 || t < wait) wait = t < 0 ? 0 : (int)t;
@@ -1001,12 +1359,14 @@ int main(int argc, char **argv) {
             long t = pend_at - now;
             if (wait < 0 || t < wait) wait = t < 0 ? 0 : (int)t;
         }
-        struct pollfd p[5] = { { lc, POLLIN, 0 },
-                               { li, POLLIN, 0 },
-                               { hci, POLLIN, 0 },
-                               { l.ctrl, POLLIN, 0 },
-                               { l.intr, POLLIN, 0 } };
-        if (poll(p, 5, wait) < 0) continue;
+        struct pollfd p[9] = {
+            { lc, POLLIN, 0 },     { li, POLLIN, 0 },
+            { hci, POLLIN, 0 },    { l.ctrl, POLLIN, 0 },
+            { l.intr, POLLIN, 0 }, { mgmt, POLLIN, 0 }, /* these four are read above */
+            { le.fd, POLLIN, 0 },  { usb.uevent, POLLIN, 0 },
+            { usb.fd, POLLOUT, 0 }
+        };
+        if (poll(p, 9, wait) < 0) continue;
         now = now_ms();
         u8 buf[256];
         struct sockaddr_l2 a;
@@ -1051,6 +1411,8 @@ int main(int argc, char **argv) {
                 close(hci), hci = -1, retry_at = now + RETRY_MS;
                 continue;
             }
+            char code[17];
+            passkey_seen(hci_code(buf, n, code), code);
             /* 04 03 0b status handle(2) bdaddr(6) link_type enc: a new ACL link */
             if (n >= 14 && buf[0] == 4 && buf[1] == 0x03) {
                 mac_text(buf + 6, s);
@@ -1064,7 +1426,7 @@ int main(int argc, char **argv) {
         if (p[3].revents & (POLLIN | POLLERR | POLLHUP)) {
             int n = (int)read(l.ctrl, buf, sizeof buf);
             if (n <= 0) {
-                char why[40];
+                char why[64];
                 snprintf(why, sizeof why, "control closed, read %d errno %d", n, n < 0 ? errno : 0);
                 link_close(&l, &o, why);
             } else if (verbose || dry) {
@@ -1075,7 +1437,7 @@ int main(int argc, char **argv) {
         if (l.intr >= 0 && (p[4].revents & (POLLIN | POLLERR | POLLHUP))) {
             int n = (int)read(l.intr, buf, sizeof buf);
             if (n <= 0) {
-                char why[40];
+                char why[64];
                 snprintf(why, sizeof why, "interrupt closed, read %d errno %d", n,
                          n < 0 ? errno : 0);
                 link_close(&l, &o, why);
@@ -1083,7 +1445,11 @@ int main(int argc, char **argv) {
                 report(&l, &o, buf, n, now);
         }
     }
+    le_close(now_ms());
+    usb_detach(&o, "stopped", now_ms());
+    mgmt_auto(0, 0), mgmt_auto_end();
     link_close(&l, &o, "stopped");
+    passkey_put(0);
     ertm_restore();
     say("stopped");
     return 0;

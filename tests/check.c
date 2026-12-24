@@ -7,12 +7,19 @@
 #define DIR "/tmp/q2-devices-check"
 #define PAD_SOCK DIR "/pad"
 #define SEEN DIR "/seen"
+#define KEYBOARD_SOCK DIR "/keyboard"
+#define PASSKEY_FILE DIR "/passkey"
 #define CONFIG_INI DIR "/config.ini"
 #define BT_STORE DIR "/bluetooth"
 #define ERTM_PARAM DIR "/disable_ertm"
 #define ERTM_SAVE DIR "/ertm"
 #define BUTTONS_FILE DIR "/buttons"
+#define USB_SYS DIR "/usb"
+#define USB_DEV DIR "/usbdev"
+#define usb_ioctl fake_usb
+static int fake_usb(int fd, unsigned long req, void *arg);
 #include "../src/devices.c"
+#include "../include/q2_keyboard.h"
 
 static int fails, checks;
 #define CHECK(c, ...)                                                                              \
@@ -171,7 +178,7 @@ static void remotes(void) {
                 (const u8 *)"\0\0\0\0\0\0\0\0", 8, "+163 -163 ");
     remote_case("keyboard play", kb, sizeof kb, (const u8 *)"\x02\x00\x04\xe8\x00\x00\x00\x00",
                 (const u8 *)"\0\0\0\0\0\0\0\0", 8, "+108 -108 ");
-    /* twelve usages, one bit each: the ninth on is past the kept eight and reads as none */
+    /* twelve usages, one bit each: all within the kept USAGES */
     static const u8 b12[] = { 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x25,
                               0x01, 0x75, 0x01, 0x95, 0x0c, 0x09, 0x30, 0x09, 0x40,
                               0x09, 0x41, 0x09, 0x42, 0x09, 0x43, 0x09, 0x44, 0x09,
@@ -180,7 +187,7 @@ static void remotes(void) {
     remote_case("12 usages, the 8th", b12, sizeof b12, (const u8 *)"\x80\x00",
                 (const u8 *)"\x00\x00", 2, "+163 -163 ");
     remote_case("12 usages, the 9th", b12, sizeof b12, (const u8 *)"\x00\x01",
-                (const u8 *)"\x00\x00", 2, "");
+                (const u8 *)"\x00\x00", 2, "+108 -108 ");
     /* a controller's descriptor (a Gamepad, and a Consumer report for its Xbox button) */
     static const u8 gp[] = { 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0xc0,
                              0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02, 0x0a,
@@ -357,6 +364,339 @@ static void extra(void) {
         sdp_hid_desc(c, c + k, &dd);
         free(c);
     }
+}
+
+/* What an app's q2_keyboard callback saw: "+4a -4 r4a " */
+static char typed[256];
+static void on_key(void *ctx, unsigned u, int state, unsigned mods, int ascii) {
+    size_t n = strlen(typed);
+    snprintf(typed + n, sizeof typed - n, "%c%x%c ",
+             state == 2 ? 'r'
+             : state    ? '+'
+                        : '-',
+             u, ascii ? ascii : '.');
+}
+static void feed(int fd, q2_keyboard *k, long now) {
+    char m[128];
+    ssize_t n;
+    typed[0] = 0;
+    while ((n = recv(fd, m, sizeof m, MSG_DONTWAIT)) > 0)
+        CHECK(q2_keyboard_feed_at(k, m, (size_t)n, (uint64_t)now, on_key, 0), "snapshot refused");
+}
+
+static void keyboards(void) {
+    struct out o;
+    struct link l;
+    struct sockaddr_un a = { AF_UNIX, KEYBOARD_SOCK };
+    q2_keyboard k;
+    u8 keys[32] = { 0 };
+    char s[256];
+    long t = 100000;
+    memset(&o, 0, sizeof o);
+    memset(&l, 0, sizeof l);
+    CHECK(!pipe(key_pipe) && !pipe(wheel_pipe), "pipes");
+    fcntl(key_pipe[0], F_SETFL, O_NONBLOCK), fcntl(wheel_pipe[0], F_SETFL, O_NONBLOCK);
+    o.keyfd = key_pipe[1], o.wheelfd = wheel_pipe[1];
+    link_reset(&l);
+    l.kind = KEYBOARD;
+    ufd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    unlink(KEYBOARD_SOCK);
+
+    /* no app: Enter, Escape and Backspace are the Q2's buttons, a letter nothing */
+#define KEY(u, on) (on ? (keys[(u) / 8] |= 1u << (u) % 8) : (keys[(u) / 8] &= ~(1u << (u) % 8)))
+#define PUT() keyboard_output(&o, KB_CLASSIC, keys, 0, t)
+    KEY(4, 1), PUT(), key_log(s);
+    CHECK(!*s, "a letter pressed %s", s);
+    KEY(4, 0), KEY(0x2a, 1), PUT(), key_log(s);
+    CHECK(!strcmp(s, "+103 "), "Backspace: %s", s);
+    KEY(0x2a, 0), KEY(0x28, 1), PUT(), key_log(s);
+    CHECK(!strcmp(s, "+116 -103 ") || !strcmp(s, "-103 +116 "), "Enter: %s", s);
+    CHECK(keyboard_tick(&o, t + 5000) == -1, "no refresh without an app");
+
+    /* an app opens under the held Enter: Centre is let go, and the Enter isn't typed in it */
+    int app = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(!bind(app, (void *)&a, sizeof a), "bind");
+    q2_keyboard_reset(&k);
+    KEY(0xe1, 1), KEY(5, 1), PUT(), key_log(s), feed(app, &k, t);
+    CHECK(!strcmp(s, "-116 "), "Centre let go: %s", s);
+    CHECK(!q2_key_down(k.keys, 0x28) && q2_key_down(k.keys, 5),
+          "the opening Enter isn't the app's");
+    CHECK(!strstr(typed, "28"), "the opening Enter was sent: %s", typed);
+    CHECK(strstr(typed, "+5B "), "shifted letter: %s", typed);
+    KEY(0x28, 0), PUT(), KEY(0x28, 1), PUT(), feed(app, &k, t);
+    CHECK(strstr(typed, "+28. "), "a new Enter is the app's: %s", typed);
+    KEY(0x28, 0), KEY(0xe1, 0), KEY(5, 0), PUT(), feed(app, &k, t);
+
+    /* a key held for 4 s with one report repeats throughout and is let go once */
+    KEY(4, 1), PUT(), feed(app, &k, t);
+    int repeats = 0, dropped = 0;
+    for (long end = t + 4000; t < end; t += 10) {
+        int w = keyboard_tick(&o, t);
+        CHECK(w >= 0 && w <= HELD_MS, "next refresh %d", w);
+        feed(app, &k, t);
+        dropped += strchr(typed, '-') != 0;
+        typed[0] = 0, q2_keyboard_tick(&k, (uint64_t)t, on_key, 0);
+        repeats += strchr(typed, 'r') != 0, dropped += strchr(typed, '-') != 0;
+    }
+    CHECK(repeats > 45 && !dropped, "held key: %d repeats, let go %d times", repeats, dropped);
+    KEY(4, 0), PUT(), feed(app, &k, t);
+    CHECK(!strcmp(typed, "-4. ") && keyboard_tick(&o, t + 5000) == -1, "let go: %s", typed);
+
+    /* Escape closes the app while held: not Return, until it is pressed again */
+    KEY(0x29, 1), PUT(), feed(app, &k, t), key_log(s);
+    close(app), unlink(KEYBOARD_SOCK);
+    keyboard_tick(&o, t += HELD_MS), PUT(), key_log(s);
+    CHECK(!*s && !kbd.app, "the closing Escape: %s", s);
+    KEY(0x29, 0), PUT(), KEY(0x29, 1), PUT(), key_log(s);
+    CHECK(!strcmp(s, "+103 "), "Escape again: %s", s);
+    link_close(&l, &o, "test"), key_log(s);
+    CHECK(!strcmp(s, "-103 "), "a disconnect lets go: %s", s);
+    close(ufd), ufd = -1;
+    for (int i = 0; i < 2; ++i) close(key_pipe[i]), close(wheel_pipe[i]);
+
+    /* the code to type while pairing */
+    char code[17], got[17] = { 0 };
+    const u8 ssp[] = { 0x17, 0, 0, 0, 12, 0, 1, 2, 3, 4, 5, 6, 2, 0x39, 0x30, 0, 0, 0 };
+    CHECK(mgmt_code(ssp, sizeof ssp, code) == 1 && !strcmp(code, "012345"), "passkey %s", code);
+    CHECK(!mgmt_code(ssp, 16, code), "a short passkey");
+    const u8 ended[] = { 0x0c, 0, 0, 0, 8, 0 }, other[] = { 0x0b, 0, 0, 0, 13, 0 };
+    CHECK(mgmt_code(ended, 6, code) == 2 && !mgmt_code(other, 6, code), "ends");
+    u8 pin[27] = { 1, 0x0d, 4, 23, 1, 2, 3, 4, 5, 6, 4, '8', '0', '4', '2' };
+    CHECK(hci_code(pin, sizeof pin, code) == 1 && !strcmp(code, "8042"), "PIN %s", code);
+    CHECK(!hci_code(pin, 13, code), "a short PIN");
+    pin[10] = 17;
+    CHECK(!hci_code(pin, sizeof pin, code), "a PIN's length");
+    passkey_put("012345");
+    int fd = open(PASSKEY_FILE, O_RDONLY);
+    CHECK(fd >= 0 && read(fd, got, 16) == 6 && !strcmp(got, "012345"), "code file %s", got);
+    if (fd >= 0) close(fd);
+    passkey_put(0);
+    CHECK(access(PASSKEY_FILE, F_OK), "code file taken away");
+}
+
+/* ---- a USB keyboard: a device with a boot keyboard, a media interface with report IDs and a
+ * mouse, behind a fake usbfs */
+static const u8 boot_desc[] = { 5,    1,    9,    6,    0xa1, 1,    5,    7,    0x19, 0xe0, 0x29,
+                                0xe7, 0x15, 0,    0x25, 1,    0x75, 1,    0x95, 8,    0x81, 2,
+                                0x75, 8,    0x95, 1,    0x81, 1,    0x19, 0,    0x2a, 0xff, 0,
+                                0x26, 0xff, 0,    0x95, 6,    0x81, 0,    0xc0 };
+static const u8 media_desc[] = { 5, 12,   9,    1, 0xa1, 1,  0x85, 3, 0x19, 0, 0x2a, 0x3c, 2, 0x15,
+                                 0, 0x26, 0x3c, 2, 0x75, 16, 0x95, 1, 0x81, 0, 0xc0 };
+static const u8 mouse_desc[] = { 5,    1, 9,    2, 0xa1, 1, 5,    9, 0x19, 1, 0x29, 3,
+                                 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81, 2, 0xc0 };
+static u8 config[] = { 18,
+                       1,
+                       0,
+                       2,
+                       0,
+                       0,
+                       0,
+                       8,
+                       1,
+                       2,
+                       3,
+                       4,
+                       0,
+                       1,
+                       0,
+                       0,
+                       0,
+                       1,
+                       9,
+                       2,
+                       84,
+                       0,
+                       3,
+                       1,
+                       0,
+                       0xa0,
+                       50,
+                       9,
+                       4,
+                       0,
+                       0,
+                       1,
+                       3,
+                       1,
+                       1,
+                       0,
+                       9,
+                       0x21,
+                       0x11,
+                       1,
+                       0,
+                       1,
+                       0x22,
+                       sizeof boot_desc,
+                       0,
+                       7,
+                       5,
+                       0x81,
+                       3,
+                       8,
+                       0,
+                       10,
+                       9,
+                       4,
+                       1,
+                       0,
+                       1,
+                       3,
+                       0,
+                       0,
+                       0,
+                       9,
+                       0x21,
+                       0x11,
+                       1,
+                       0,
+                       1,
+                       0x22,
+                       sizeof media_desc,
+                       0,
+                       7,
+                       5,
+                       0x82,
+                       3,
+                       8,
+                       0,
+                       10,
+                       9,
+                       4,
+                       2,
+                       0,
+                       1,
+                       3,
+                       1,
+                       2,
+                       0,
+                       9,
+                       0x21,
+                       0x11,
+                       1,
+                       0,
+                       1,
+                       0x22,
+                       sizeof mouse_desc,
+                       0,
+                       7,
+                       5,
+                       0x83,
+                       3,
+                       8,
+                       0,
+                       10 };
+static struct usbdevfs_urb *waiting[4], *ready[4];
+static int nready, usb_gone, claimed, protocol;
+static int fake_usb(int fd, unsigned long req, void *arg) {
+    if (usb_gone && req != USBDEVFS_DISCARDURB) return errno = ENODEV, -1;
+    if (req == USBDEVFS_DISCONNECT_CLAIM)
+        claimed |= 1 << ((struct usbdevfs_disconnect_claim *)arg)->interface;
+    if (req == USBDEVFS_RELEASEINTERFACE) claimed &= ~(1 << *(int *)arg);
+    if (req == USBDEVFS_CONTROL) {
+        struct usbdevfs_ctrltransfer *c = arg;
+        static const struct {
+            const u8 *d;
+            int n;
+        } r[] = { { boot_desc, sizeof boot_desc },
+                  { media_desc, sizeof media_desc },
+                  { mouse_desc, sizeof mouse_desc } };
+        if (c->bRequest == 0x0b) protocol = c->wValue;
+        if (c->bRequest != 6) return 0;
+        CHECK(claimed & 1 << c->wIndex, "asked before claimed");
+        memcpy(c->data, r[c->wIndex].d, (size_t)r[c->wIndex].n);
+        return r[c->wIndex].n;
+    }
+    if (req == USBDEVFS_SUBMITURB) waiting[((struct usbdevfs_urb *)arg)->endpoint & 3] = arg;
+    if (req == USBDEVFS_REAPURBNDELAY) {
+        if (!nready) return errno = EAGAIN, -1;
+        *(void **)arg = ready[--nready];
+    }
+    return 0;
+}
+static void usb_send(int ep, int status, const void *d, int n) {
+    struct usbdevfs_urb *u = waiting[ep];
+    CHECK(u && u->buffer_length >= n, "no request waits on %d", ep);
+    if (!u) return;
+    waiting[ep] = 0, u->status = status, u->actual_length = n;
+    if (n) memcpy(u->buffer, d, (size_t)n);
+    ready[nready++] = u;
+}
+static void usb_file(const char *path, const void *d, size_t n) {
+    FILE *f = fopen(path, "w");
+    CHECK(f && fwrite(d, 1, n, f) == n, "%s", path);
+    if (f) fclose(f);
+}
+
+static void usb_keyboards(void) {
+    struct out o;
+    char s[256];
+    memset(&o, 0, sizeof o);
+    CHECK(!pipe(key_pipe) && !pipe(wheel_pipe), "pipes");
+    fcntl(key_pipe[0], F_SETFL, O_NONBLOCK), fcntl(wheel_pipe[0], F_SETFL, O_NONBLOCK);
+    o.keyfd = key_pipe[1], o.wheelfd = wheel_pipe[1];
+    mkdir(USB_SYS, 0755), mkdir(USB_SYS "/1-1", 0755), mkdir(USB_DEV, 0755),
+        mkdir(USB_DEV "/001", 0755);
+    usb_file(USB_SYS "/1-1/descriptors", config, sizeof config);
+    usb_file(USB_SYS "/1-1/busnum", "1\n", 2), usb_file(USB_SYS "/1-1/devnum", "5\n", 2);
+    usb_file(USB_SYS "/1-1/bConfigurationValue", "1\n", 2);
+    usb_file(USB_DEV "/001/005", "", 0);
+    struct usb_if f[8];
+    int audio;
+    CHECK(usb_parse(config, sizeof config, 1, f, 8, &audio) == 3 && f[0].boot && !f[1].boot &&
+              f[1].ep == 0x82 && f[2].desc == sizeof mouse_desc && !audio,
+          "interfaces");
+    CHECK(!usb_parse(config, sizeof config, 2, f, 8, &audio), "another configuration's");
+    for (int n = 0; n < (int)sizeof config; ++n)
+        usb_parse(config, n, 1, f, 8, &audio); /* cut anywhere */
+
+    long t = 1000;
+    usb_poll(&o, t);
+    CHECK(usb.fd >= 0 && usb.parts == 2 && claimed == 3 && protocol == 1,
+          "attached: %d parts, claimed %x", usb.parts, claimed);
+    CHECK(usb.part[0].len == 8 && usb.part[1].len == 3, "lengths %d %d", usb.part[0].len,
+          usb.part[1].len);
+    usb_send(1, 0, "\0\0\x28\0\0\0\0\0", 8), usb_poll(&o, t), key_log(s);
+    CHECK(!strcmp(s, "+116 "), "Enter: %s", s);
+    usb_send(2, 0, "\3\xcd\0", 3), usb_poll(&o, t), key_log(s);
+    CHECK(!strcmp(s, "+108 "), "Play with Enter held: %s", s);
+    usb_send(2, 0, "\3\0\0", 3), usb_send(1, 0, "\0\0\0\0\0\0\0\0", 8), usb_poll(&o, t), key_log(s);
+    CHECK(strstr(s, "-116") && strstr(s, "-108"), "let go: %s", s);
+    usb_send(2, 0, "\3\x24\2", 3), usb_poll(&o, t), key_log(s);
+    CHECK(!strcmp(s, "+103 "), "Back: %s", s);
+    usb_send(1, -EPIPE, 0, 0), usb_poll(&o, t);
+    CHECK(usb.fd >= 0 && waiting[1], "a stall is got over");
+    usb_gone = 1, usb_poll(&o, t), key_log(s);
+    CHECK(usb.fd < 0 && !strcmp(s, "-103 "), "unplugged: %s", s);
+
+    /* a USB DAC with volume buttons isn't touched */
+    usb_gone = claimed = 0;
+    usb_file(USB_SYS "/1-1/devnum", "6\n", 2), usb_file(USB_DEV "/001/006", "", 0);
+    config[32] = 1, config[33] = 1; /* the first interface is sound */
+    usb_file(USB_SYS "/1-1/descriptors", config, sizeof config);
+    usb_poll(&o, t + 5000);
+    CHECK(usb.fd < 0 && !claimed && !strcmp(usb.skip[0], "1/6"), "a DAC was claimed: %x", claimed);
+    for (int i = 0; i < 2; ++i) close(key_pipe[i]), close(wheel_pipe[i]);
+}
+
+static void descriptors(void) {
+    static struct link l;
+    u8 keys[32];
+    unsigned media;
+    /* a page and size pushed, changed and popped; then 10 listed media usages, one bit each */
+    const u8 d[] = { 5,    1,    9,    6,    0xa1, 1,    5,    7,    0x15, 0,    0x25, 1,
+                     0x75, 1,    0xa4, 5,    1,    0x75, 8,    0x95, 1,    0x81, 1,    0xb4,
+                     0x19, 4,    0x29, 11,   0x95, 8,    0x81, 2,    5,    12,   9,    0xe2,
+                     9,    0xe9, 9,    0xea, 9,    0xb7, 9,    0xb8, 9,    0xb9, 9,    0xbc,
+                     9,    0xbd, 9,    0xcd, 9,    0xb5, 0x95, 10,   0x81, 2,    0xc0 };
+    link_reset(&l), hid_parse(d, sizeof d, &l.hid);
+    CHECK(l.hid.insize == 4, "length %d", l.hid.insize);
+    CHECK(keyboard_read(&l, (const u8 *)"\xff\1\0\1", 4, keys, &media) && keys[0] == 0x10 &&
+              !keys[1] && media == K_PLAY,
+          "after Pop: %x, media %x", keys[0], media);
+    const u8 pad[] = { 5, 1, 9, 7, 0xa1, 1, 0xc0 };
+    hid_parse(pad, sizeof pad, &l.hid);
+    CHECK(l.hid.keyboard, "a keypad");
 }
 
 int main(void) {
@@ -542,7 +882,63 @@ int main(void) {
     extra();
     remotes();
     gamepads();
+    {
+        /* Standard six-key keyboard with report ID and a separate media report. */
+        const u8 desc[] = { 0x05, 1,    0x09, 6,    0xa1, 1,    0x85, 1,    0x05, 7,    0x19,
+                            0xe0, 0x29, 0xe7, 0x15, 0,    0x25, 1,    0x75, 1,    0x95, 8,
+                            0x81, 2,    0x75, 8,    0x95, 1,    0x81, 1,    0x19, 0,    0x29,
+                            0x65, 0x15, 0,    0x25, 0x65, 0x75, 8,    0x95, 6,    0x81, 0,
+                            0xc0, 0x05, 0x0c, 0x09, 1,    0xa1, 1,    0x85, 2,    0x09, 0xcd,
+                            0x15, 0,    0x25, 1,    0x75, 1,    0x95, 1,    0x81, 2,    0xc0 };
+        struct link kl = { 0 };
+        struct want kw;
+        u8 keys[32];
+        unsigned media;
+        hid_parse(desc, sizeof desc, &kl.hid);
+        CHECK(kl.hid.keyboard && !kl.hid.gamepad, "keyboard collection");
+        const u8 press[] = { 1, 2, 0, 4, 0x52, 0x28, 0, 0, 0 };
+        CHECK(keyboard_read(&kl, press, sizeof press, keys, &media), "keyboard report");
+        CHECK(keyboard_down(keys, 4) && keyboard_down(keys, 0xe1), "A and left shift");
+        keyboard_map(keys, media, &kw);
+        CHECK(kw.wheel == -1 && kw.keys == K_CENTRE, "keyboard navigation");
+        const u8 mpress[] = { 2, 1 };
+        CHECK(keyboard_read(&kl, mpress, sizeof mpress, keys, &media) && media == K_PLAY &&
+                  keyboard_down(keys, 4),
+              "independent report IDs");
+        const u8 rollover[] = { 1, 0, 0, 1, 1, 1, 1, 1, 1 };
+        CHECK(!keyboard_read(&kl, rollover, sizeof rollover, keys, &media), "reject rollover");
+        CHECK(!keyboard_read(&kl, press, 2, keys, &media), "reject short report");
+        const u8 invalid[] = { 1, 0, 0, 0x70, 0, 0, 0, 0, 0 };
+        CHECK(keyboard_read(&kl, invalid, sizeof invalid, keys, &media) &&
+                  !keyboard_down(keys, 0x70),
+              "ignore usage outside descriptor range");
+        const u8 release[] = { 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+        CHECK(keyboard_read(&kl, release, sizeof release, keys, &media) &&
+                  !keyboard_down(keys, 4) && media == K_PLAY,
+              "release keyboard only");
+        link_reset(&kl);
+        CHECK(keyboard_gatt_read(&kl, 1, 1, press + 1, sizeof press - 1, keys, &media) &&
+                  keyboard_down(keys, 4) && keyboard_down(keys, 0xe1),
+              "BLE input report");
+        CHECK(keyboard_gatt_read(&kl, 2, 1, mpress + 1, sizeof mpress - 1, keys, &media) &&
+                  media == K_PLAY && keyboard_down(keys, 4),
+              "BLE separate media report");
+        CHECK(!keyboard_gatt_read(&kl, 1, 2, press + 1, sizeof press - 1, keys, &media) &&
+                  !keyboard_gatt_read(&kl, 0, 1, press + 1, sizeof press - 1, keys, &media) &&
+                  !keyboard_gatt_read(&kl, 256, 1, press + 1, sizeof press - 1, keys, &media) &&
+                  !keyboard_gatt_read(&kl, 1, 1, press + 1, 1, keys, &media),
+              "reject invalid BLE notifications");
+        CHECK(keyboard_gatt_read(&kl, 1, 1, release + 1, sizeof release - 1, keys, &media) &&
+                  !keyboard_down(keys, 4) && media == K_PLAY,
+              "BLE release preserves media");
+        link_reset(&kl);
+        CHECK(keyboard_read(&kl, release, sizeof release, keys, &media) && !media,
+              "disconnect clears keyboard and media");
+    }
     unsetenv("Q2_APP_DIR");
+    keyboards();
+    descriptors();
+    usb_keyboards();
     printf("%d of %d checks failed\n", fails, checks);
     return fails != 0;
 }
