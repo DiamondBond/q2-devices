@@ -1,18 +1,28 @@
 # Devices
 
-Use a Bluetooth keyboard, media remote or controller with [Q2 Pod](https://github.com/DiamondBond/q2-pod). Navigate the player, type into search boxes or play a card game with the sticks and triggers.
+Use a USB or Bluetooth keyboard, a 2.4 GHz keyboard receiver, a Bluetooth media remote or a controller with [Q2 Pod](https://github.com/DiamondBond/q2-pod). Navigate the player, type into search boxes or play a card game with the sticks and triggers.
 
-A card app for the Shanling Q2, with no row of its own. It needs Q2 Pod 1.9.6 or later. Install it from Q2 Pod's App Store, or unzip `devices.zip` at the card's root (it holds one folder, `.devices`). A game that needs it brings it along: the App Store installs Devices with the game. Q2 Pod starts it when Bluetooth turns on and stops it when Bluetooth turns off.
+Install **Devices** from **Library → App Store** on the Shanling Q2, or unzip `devices.zip` at the card's root (it holds one folder, `.devices`). The App Store also installs Devices with games that need it. Navigation needs Q2 Pod 1.9.6 or later. Typing needs **Q2 Pod 2.0.9 or later**.
 
-## Devices
+Open **Library → Apps → Devices** to check connections and look up controls. On firmware with typing support, **Try Typing** opens a blank text field. Enter or Escape returns to the list. Devices discards the text.
+
+## USB keyboards and receivers
+
+1. Connect a keyboard or its paired 2.4 GHz receiver through a USB-C OTG adapter. Pair the keyboard with its receiver first if needed.
+2. With Bluetooth off, open **Library → Apps → Devices** to start USB input. With Bluetooth on, Devices starts automatically.
+3. Once **USB Keyboard** shows **Connected**, use Up and Down to scroll. You can leave the page and keep using the keyboard. If you switch Bluetooth off, reopen Devices to resume USB input.
+
+The connection indicator shows that the Q2 has detected the keyboard or receiver. If a receiver appears connected but no keys work, check the keyboard's power and receiver pairing.
+
+## Bluetooth
 
 Devices reads Bluetooth Classic HID and Bluetooth LE HID over GATT. For LE it uses the Q2's BlueZ service to read the device's Report Map and subscribe to its input reports.
 
-- **Keyboards** navigate the player. Typing into an open text field needs **Q2 Pod 2.0.9 or later**.
+- **Keyboards** use the same controls as USB keyboards.
 - **Media remotes**, including ring and steering-wheel buttons, can send playback and menu keys.
 - **Controllers** include Xbox One S and Xbox Wireless, DualShock 4 and DualSense in their standard Bluetooth mode, and other gamepads and joysticks that describe their buttons and axes.
 
-## Pairing
+### Pairing
 
 1. Turn on Bluetooth in **System settings → Wireless → Bluetooth**.
 2. Put the device in pairing mode. On an Xbox controller, turn it on and hold the pair button on its top until the Xbox button flashes fast.
@@ -24,7 +34,7 @@ If the device doesn't reconnect when you turn it on, select it again in the Blue
 
 | Keyboard | In menus | In a text field on Q2 Pod 2.0.9 or later |
 | --- | --- | --- |
-| Up / Down | Turn the wheel | Go to the beginning / end |
+| Up / Down or Page Up / Page Down | Turn the wheel | Go to the beginning / end |
 | Left / Right | Previous / Next | Move the cursor |
 | Enter | Centre | Done |
 | Escape | Return | Cancel |
@@ -67,10 +77,11 @@ makes button 1 B, 2 A, 3 Y and 4 X, 7 and 8 nothing, and 13 the Xbox button, Ret
 
 ## Limits
 
-- One input device at a time. Disconnect the current device before switching.
-- LE input needs a paired, bonded and connected device with a readable HID Report Map and input Report References. Devices uses the Q2's own pairing and connection controls. Devices that require a proprietary setup command or a USB receiver are unsupported.
+- One USB keyboard or receiver and one Bluetooth input device can work together. Disconnect the current device before switching to another of the same type.
+- USB support is for standard HID keyboards and keyboard receivers, including their media keys. A receiver that needs proprietary software on the host may not work.
+- LE input needs a paired, bonded and connected device with a readable HID Report Map and input Report References. Devices uses the Q2's own pairing and connection controls.
 - While Devices runs, the Q2's Bluetooth uses L2CAP's basic mode on every link (`disable_ertm` on), as an Xbox controller drops the link when it is offered the enhanced mode. Headphones and phones play as before, but a phone or car may lose AVRCP browsing; track info, play controls and audio are unaffected. Devices puts the setting back when it stops, and a restart of the Q2 does too.
-- Only a device paired with the Q2 is read.
+- Only Bluetooth devices paired with the Q2 are read.
 - A device paired before Devices was installed works too. Classic uses the layout saved when it paired.
 
 ## For game authors
@@ -104,13 +115,15 @@ Put `needs=devices` in the game's `q2app`: the App Store then installs Devices w
 | `make check-le` | Runs the LE client against a simulated BlueZ service on a private bus. Requires `dbus-run-session` and Python 3 with PyGObject |
 | `make clean` | Removes `build/` and `dist/` |
 
-`q2-devices -v` prints controller reports and their mappings. Keyboard reports and typed text stay out of the log. `-n` prints the mappings without sending input.
+`q2-devices -v` prints controller reports and their mappings. Keyboard reports and typed text stay out of the log. `-n` prints Bluetooth mappings without sending input or claiming USB interfaces.
 
 The code is C11, formatted with clang-format (`.clang-format`). `src/crt-q2.c` is kept as it came.
 
 ## Credits
 
 The Xbox decoder, the button mapping, the wheel finger and the game feed are Carbon-66's, written for Q2 Pod as q2pad.
+
+The USB keyboard driver and receiver tests are adapted from [Lampson's keyboard contribution](https://github.com/DiamondBond/q2-devices/pull/1).
 
 ## Licence
 

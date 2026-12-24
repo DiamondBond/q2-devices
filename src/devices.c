@@ -1,4 +1,4 @@
-/* q2-devices: Bluetooth Classic and LE HID devices as the Q2's own wheel and buttons.
+/* q2-devices: Bluetooth and USB HID devices as the Q2's own wheel and buttons.
  *
  * The Q2's kernel has HIDP and hid-input but no hid-generic, and its bluetoothd no input plugin,
  * so a controller links and nothing reads it. For Classic the app holds the two
@@ -241,6 +241,7 @@ static void map_pad(const struct pad *p, int *sx, int *sy, struct want *w) {
 struct out {
     int keyfd, wheelfd;
     unsigned keys;
+    struct want bt, usb;
     int touching, dir, last, travel16, owed16, settle, flip, units16, raw;
     long next_frame, next_tick;
 };
@@ -383,10 +384,28 @@ static int wheel_run(struct out *o, long now) {
     return o->touching ? FRAME_MS : -1;
 }
 
-static void out_release(struct out *o) {
-    keys_apply(o, 0);
-    o->dir = 0;
-    if (o->touching) wheel_lift(o);
+/* A keyboard can stay plugged in while a Bluetooth remote or gamepad is in use. Releasing
+ * either source must leave the other's keys down and its wheel moving. */
+static void controls(struct out *o, long now) {
+    int dir = o->usb.wheel + o->bt.wheel;
+    keys_apply(o, o->bt.keys | o->usb.keys);
+    wheel_want(o, (dir > 0) - (dir < 0), now);
+}
+
+static void release_input(struct out *o, struct want *source, long now) {
+    int turning = source->wheel;
+    *source = (struct want){ 0 };
+    controls(o, now);
+    if (turning && !o->dir && o->touching) wheel_lift(o);
+}
+
+static void apply_keyboard(struct out *o, struct want *source, unsigned keys, long now) {
+    source->keys = keys & ((1u << NKEYS) - 1);
+    source->wheel = !!(keys & K_DOWN) - !!(keys & K_UP);
+    /* Never log keyboard reports or the text they produce. */
+    if (verbose || dry) say("input: wheel %d keys %x", source->wheel, source->keys);
+    out_open(o);
+    controls(o, now);
 }
 
 /* Every key up and the finger lifted, whatever this run thinks is held: a run that ended with a
@@ -902,7 +921,8 @@ static void link_close(struct link *l, struct out *o, const char *why) {
     keyboard_close(&l->kb);
     link_reset(l);
     raw_send(&l->pad); /* a reading game lets go too */
-    out_release(o);    /* nothing stays held */
+    release_input(o, &o->bt, now_ms());
+    o->raw = 0;
 }
 
 /* Whether the device is bonded: bluetoothd keeps a [LinkKey] in its info file. Only a bonded
@@ -959,12 +979,7 @@ static void report(struct link *l, struct out *o, const u8 *buf, int n, long now
         int media = remote_keys(&l->hid, buf + 1, n - 1, &down);
         if (media < 0) return;
         unsigned keys = (unsigned)media | keyboard_read(&l->kb, &down, now, dry);
-        int wheel = !!(keys & K_DOWN) - !!(keys & K_UP);
-        /* Never log keyboard reports or the text they produce. */
-        if (verbose || dry) say("remote: wheel %d keys %x", wheel, keys);
-        out_open(o);
-        keys_apply(o, keys & ((1u << NKEYS) - 1));
-        wheel_want(o, wheel, now);
+        apply_keyboard(o, &o->bt, keys, now);
         return;
     }
     int changed = l->kind == PAD ? xbox_decode(buf + 1, n - 1, &l->pad)
@@ -986,20 +1001,22 @@ static void report(struct link *l, struct out *o, const u8 *buf, int n, long now
     out_open(o);
     if (raw_send(&l->pad)) {
         static long seen_at;
-        if (!o->raw) out_release(o), o->raw = 1, say("a game reads the controller");
+        if (!o->raw) release_input(o, &o->bt, now), o->raw = 1, say("a game reads the controller");
         /* the game's input never reaches demo, whose game host ends a game idle for 2 minutes:
          * SEEN's new mtime tells it the controller is in use */
         if (!seen_at || now - seen_at >= SEEN_MS) {
             file_put(SEEN, "1");
             seen_at = now;
         }
-        keys_apply(o, l->pad.btn & B_GUIDE ? K_RETURN : 0);
+        o->bt.keys = l->pad.btn & B_GUIDE ? K_RETURN : 0;
+        controls(o, now);
         return;
     }
     if (o->raw)
-        out_release(o), o->raw = 0, say("no game reads the controller: driving the Q2's controls");
-    keys_apply(o, w.keys);
-    wheel_want(o, w.wheel, now);
+        release_input(o, &o->bt, now),
+            o->raw = 0, say("no game reads the controller: driving the Q2's controls");
+    o->bt = w;
+    controls(o, now);
 }
 
 /* A GATT report omits the ID carried by its Report Reference. Reconstruct the same input
@@ -1035,6 +1052,9 @@ void le_lost(struct link *l, struct out *o) {
     if (l->le) link_close(l, o, "LE disconnected");
 }
 
+#include "keyboard-usb.h"
+#include "menu.h"
+
 #ifndef NO_MAIN
 static void on_term(int sig) { quit = sig; }
 
@@ -1066,12 +1086,13 @@ int main(int argc, char **argv) {
     out_open(&o);
     if (clear) out_clear(&o);
     ertm_off();
-    /* Q2 Pod starts the app when Bluetooth turns on and stops it when Bluetooth turns off. The
+    /* Q2 Pod starts the app for Bluetooth or when its Library row opens. The
      * Q2's bluetoothd has no input plugin, so the HID PSMs are free; hci0 comes with rtk_hciattach,
      * maybe after the start: both are retried until there. */
     int lc = -1, li = -1, hci = -1, said = 0;
     long retry_at = 0;
     say("started%s", dry ? ", printing only" : "");
+    if (!dry) usb_watch(now_ms()), menu_open();
 
     int pend = 0; /* a HID device linked: connect out at pend_at unless it connects in */
     u8 pend_mac[6] = { 0 };
@@ -1110,8 +1131,11 @@ int main(int argc, char **argv) {
                     close(c);
             }
         }
-        int wait = wheel_run(&o, now), repeat = keyboard_repeat(&l.kb, now);
-        if (repeat >= 0 && (wait < 0 || repeat < wait)) wait = repeat;
+        int wait = usb_due(now);
+        int due[] = { wheel_run(&o, now), keyboard_repeat(&l.kb, now),
+                      keyboard_repeat(&usb.kb, now), menu_due(now) };
+        for (unsigned k = 0; k < sizeof due / sizeof *due; ++k)
+            if (due[k] >= 0 && (wait < 0 || due[k] < wait)) wait = due[k];
         if (lc < 0 || li < 0 || hci < 0) {
             long t = retry_at - now;
             if (wait < 0 || t < wait) wait = t < 0 ? 0 : (int)t;
@@ -1120,14 +1144,17 @@ int main(int argc, char **argv) {
             long t = pend_at - now;
             if (wait < 0 || t < wait) wait = t < 0 ? 0 : (int)t;
         }
-        struct pollfd p[5] = { { lc, POLLIN, 0 },
-                               { li, POLLIN, 0 },
-                               { hci, POLLIN, 0 },
-                               { l.ctrl, POLLIN, 0 },
-                               { l.intr, POLLIN, 0 } };
-        if (le_poll(&l, &o, p, 5, wait, now) < 0 || p[3].fd != l.ctrl || p[4].fd != l.intr)
-            continue; /* LE may have replaced the polled Classic link */
+        struct pollfd p[] = { { lc, POLLIN, 0 },         { li, POLLIN, 0 },
+                              { hci, POLLIN, 0 },        { l.ctrl, POLLIN, 0 },
+                              { l.intr, POLLIN, 0 },     { usb.uevent, POLLIN, 0 },
+                              { usb.fd, POLLOUT, 0 },    { menu.server, POLLIN, 0 },
+                              { menu.client, POLLIN, 0 } };
+        if (le_poll(&l, &o, p, sizeof p / sizeof *p, wait, now) < 0) continue;
         now = now_ms();
+        usb_poll(&o, now, p[5].revents, p[6].revents);
+        menu_poll(&l, now, p[7].revents, p[8].revents);
+        if (p[3].fd != l.ctrl || p[4].fd != l.intr)
+            continue; /* LE may have replaced the polled Classic link */
         u8 buf[514];
         struct sockaddr_l2 a;
         socklen_t al = sizeof a;
@@ -1203,7 +1230,10 @@ int main(int argc, char **argv) {
                 report(&l, &o, buf, n, now);
         }
     }
+    menu_close();
+    usb_detach(&o, "stopped", now_ms());
     link_close(&l, &o, "stopped");
+    if (o.touching) wheel_lift(&o);
     ertm_restore();
     say("stopped");
     return 0;

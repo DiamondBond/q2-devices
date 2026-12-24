@@ -14,6 +14,7 @@ DIST = dist/.devices
 all: $(DIST)/q2-devices $(DIST)/q2app $(DIST)/run dist/devices.zip
 
 build/q2/le.o: CFLAGS += $(shell pkg-config --cflags-only-I gio-2.0)
+build/q2/devices.o build/host/check build/host/le: src/keyboard-usb.h src/menu.h
 build/q2/le.o build/q2/devices.o: src/le.h
 build/q2/%.o: src/%.c src/keyboard.h
 	@mkdir -p build/q2

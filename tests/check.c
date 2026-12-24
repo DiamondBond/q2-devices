@@ -12,6 +12,12 @@
 #define ERTM_PARAM DIR "/disable_ertm"
 #define ERTM_SAVE DIR "/ertm"
 #define BUTTONS_FILE DIR "/buttons"
+#define BROWSE_SOCKET DIR "/browse.sock"
+#define CAPS DIR "/caps"
+#define USB_SYS DIR "/usb"
+#define USB_DEV DIR "/usbdev"
+#define usb_ioctl fake_usb
+static int fake_usb(int fd, unsigned long req, void *arg);
 #include "../src/devices.c"
 
 static int fails, checks;
@@ -308,7 +314,7 @@ static void controllers(void) {
     r[6] = 0x38, r[7] = r[8] = 0;
     report(&l, &o, r, sizeof r, 0);
     CHECK(l.pad.btn == B_B, "override Sony defaults: %x", l.pad.btn);
-    out_release(&o);
+    release_input(&o, &o.bt, 0);
     key_log(s);
     unlink(BUTTONS_FILE);
 
@@ -366,7 +372,7 @@ static void keyboards(void) {
                   { 4, 5, 0 },      { 0x80, 6, 0 },   { 0, 0x39, 0 },    { 0, 0x2a, 8 },
                   { 0, 0x50, 2 },   { 0, 0x4f, 6 },   { 0, 0x4a, 1 },    { 0, 0x4d, 5 },
                   { 0, 0x52, 1 },   { 0, 0x51, 5 },   { 0, 0x28, 13 },   { 0, 0x58, 13 },
-                  { 0, 0x29, 27 } };
+                  { 0, 0x29, 27 },  { 0, 0x4b, 1 },   { 0, 0x4e, 5 } };
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
         r[1] = cases[i].mods, r[3] = cases[i].key;
         report(&l, &o, r, sizeof r, t);
@@ -449,6 +455,231 @@ static void le_inputs(void) {
     le_lost(&l, &o);
     key_log(s);
     CHECK(!strcmp(s, "+116 -116 "), "unnumbered LE keys: %s", s);
+}
+
+/* ---- a USB keyboard: a device with a boot keyboard, a media interface with report IDs and a
+ * mouse, behind a fake usbfs */
+static const u8 media_desc[] = { 5, 12,   9,    1, 0xa1, 1,  0x85, 3, 0x19, 0, 0x2a, 0x3c, 2, 0x15,
+                                 0, 0x26, 0x3c, 2, 0x75, 16, 0x95, 1, 0x81, 0, 0xc0 };
+static const u8 mouse_desc[] = { 5,    1, 9,    2, 0xa1, 1, 5,    9, 0x19, 1, 0x29, 3,
+                                 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81, 2, 0xc0 };
+// clang-format off
+static u8 config[] = {
+    18, 1, 0, 2, 0, 0, 0, 8, 1, 2, 3, 4, 0, 1, 0, 0, 0, 1, /* device */
+    9, 2, 84, 0, 3, 1, 0, 0xa0, 50, /* configuration */
+    9, 4, 0, 0, 1, 3, 1, 1, 0, /* boot keyboard */
+    9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof kb, 0,
+    7, 5, 0x81, 3, 8, 0, 10,
+    9, 4, 1, 0, 1, 3, 0, 0, 0, /* media keys */
+    9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof media_desc, 0,
+    7, 5, 0x82, 3, 8, 0, 10,
+    9, 4, 2, 0, 1, 3, 1, 2, 0, /* boot mouse */
+    9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof mouse_desc, 0,
+    7, 5, 0x83, 3, 8, 0, 10,
+};
+// clang-format on
+static struct usbdevfs_urb *waiting[4], *ready[4];
+static int nready, usb_gone, claimed, protocol;
+static int fake_usb(int fd, unsigned long req, void *arg) {
+    if (usb_gone && req != USBDEVFS_DISCARDURB) return errno = ENODEV, -1;
+    if (req == USBDEVFS_DISCONNECT_CLAIM)
+        claimed |= 1 << ((struct usbdevfs_disconnect_claim *)arg)->interface;
+    if (req == USBDEVFS_RELEASEINTERFACE) claimed &= ~(1 << *(int *)arg);
+    if (req == USBDEVFS_CONTROL) {
+        struct usbdevfs_ctrltransfer *c = arg;
+        static const struct {
+            const u8 *d;
+            int n;
+        } r[] = { { kb, sizeof kb },
+                  { media_desc, sizeof media_desc },
+                  { mouse_desc, sizeof mouse_desc } };
+        if (c->bRequest == 0x0b) protocol = c->wValue;
+        if (c->bRequest != 6) return 0;
+        CHECK(claimed & 1 << c->wIndex, "asked before claimed");
+        memcpy(c->data, r[c->wIndex].d, (size_t)r[c->wIndex].n);
+        return r[c->wIndex].n;
+    }
+    if (req == USBDEVFS_SUBMITURB) waiting[((struct usbdevfs_urb *)arg)->endpoint & 3] = arg;
+    if (req == USBDEVFS_REAPURBNDELAY) {
+        if (!nready) return errno = EAGAIN, -1;
+        *(void **)arg = ready[--nready];
+    }
+    return 0;
+}
+static void usb_send(int ep, int status, const void *d, int n) {
+    struct usbdevfs_urb *u = waiting[ep];
+    CHECK(u && u->buffer_length >= n, "no request waits on %d", ep);
+    if (!u) return;
+    waiting[ep] = 0, u->status = status, u->actual_length = n;
+    if (n) memcpy(u->buffer, d, (size_t)n);
+    ready[nready++] = u;
+}
+static void usb_file(const char *path, const void *d, size_t n) {
+    FILE *f = fopen(path, "w");
+    CHECK(f && fwrite(d, 1, n, f) == n, "%s", path);
+    if (f) fclose(f);
+}
+
+/* As Q2 Pod asks for a page, including a request split between two reads. */
+static const char *page(const struct link *l, const char *op) {
+    static char reply[1024];
+    struct sockaddr_un a = { AF_UNIX, BROWSE_SOCKET };
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || connect(fd, (void *)&a, sizeof a)) {
+        CHECK(0, "Devices page socket");
+        if (fd >= 0) close(fd);
+        return "";
+    }
+    menu_poll(l, 100, 1, 0);
+    write(fd, "Q2SPOT/1\n", 9);
+    menu_poll(l, 110, 0, 1);
+    CHECK(menu_due(120) == 980 && menu.used == 9, "split request");
+    dprintf(fd, "123\t%s\n", op);
+    shutdown(fd, SHUT_WR);
+    menu_poll(l, 130, 0, 1);
+    int n = (int)recv(fd, reply, sizeof reply - 1, MSG_DONTWAIT);
+    close(fd);
+    reply[n > 0 ? n : 0] = 0;
+    CHECK(menu.client < 0 && !menu.used && !memcmp(menu.request, (char[512]){ 0 }, 512),
+          "finished request still held");
+    CHECK(strstr(reply, "Q2SPOT/1\n123\tok\t") == reply, "bad reply for %s", op);
+    return reply;
+}
+
+static void pages(void) {
+    struct link l = { 0 };
+    link_reset(&l);
+    menu_open();
+    struct stat st;
+    CHECK(menu.server >= 0 && !stat(BROWSE_SOCKET, &st) && (st.st_mode & 0777) == 0600,
+          "page permissions");
+    put(CAPS, "field nottyping typing2\n");
+    const char *r = page(&l, "menu");
+    CHECK(strstr(r, "refresh\t\n") && strstr(r, "No input device connected") &&
+              strstr(r, "Requires Q2 Pod 2.0.9") && !strstr(r, "field\t"),
+          "older firmware");
+    CHECK(strstr(page(&l, "usb"), "USB-C OTG"), "USB help");
+    CHECK(strstr(page(&l, "keys"), "Enter and Esc"), "key help");
+    put(CAPS, "field typing\n");
+    l.le = 1, l.kind = REMOTE, l.hid.keyboard = 1;
+    r = page(&l, "test\tSample");
+    CHECK(strstr(r, "LE keyboard connected") && strstr(r, "field\ttest\tTry Typing") &&
+              !strstr(r, "Sample"),
+          "test field");
+    l.kind = GAMEPAD;
+    CHECK(strstr(page(&l, "bt"), "LE controller connected"), "BT status");
+    l.le = 0, l.intr = 3, l.kind = REMOTE, l.hid.keyboard = 0;
+    CHECK(!strcmp(bt_status(&l), "Remote connected"), "Classic status");
+    int pair[2];
+    if (!socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) {
+        menu.client = pair[0], menu.deadline = 900;
+        menu_poll(&l, 900, 0, 0);
+        CHECK(menu.client < 0 && menu_due(900) < 0, "stalled request");
+        close(pair[1]);
+    }
+    menu_close();
+    CHECK(access(BROWSE_SOCKET, F_OK), "socket on shutdown");
+}
+
+static void usb_keyboards(void) {
+    struct out o;
+    char s[256];
+    memset(&o, 0, sizeof o);
+    o.keyfd = key_pipe[1], o.wheelfd = wheel_pipe[1];
+    mkdir(USB_SYS, 0755), mkdir(USB_SYS "/1-1", 0755), mkdir(USB_DEV, 0755),
+        mkdir(USB_DEV "/001", 0755);
+    usb_file(USB_SYS "/1-1/descriptors", config, sizeof config);
+    usb_file(USB_SYS "/1-1/busnum", "1\n", 2), usb_file(USB_SYS "/1-1/devnum", "5\n", 2);
+    usb_file(USB_SYS "/1-1/bConfigurationValue", "1\n", 2);
+    usb_file(USB_DEV "/001/005", "", 0);
+    struct usb_if f[8];
+    int audio;
+    CHECK(usb_parse(config, sizeof config, 1, f, 8, &audio) == 2 && f[0].boot && !f[1].boot &&
+              f[1].ep == 0x82 && f[1].desc == sizeof media_desc && !audio,
+          "interfaces");
+    CHECK(!usb_parse(config, sizeof config, 2, f, 8, &audio), "another configuration's");
+    for (int n = 0; n < (int)sizeof config; ++n)
+        usb_parse(config, n, 1, f, 8, &audio); /* cut anywhere */
+
+    long t = 1000;
+    usb.at = t;
+    usb_due(t);
+    CHECK(usb.fd >= 0 && usb.parts == 2 && claimed == 3 && protocol == 1,
+          "attached: %d parts, claimed %x", usb.parts, claimed);
+    struct link l = { 0 };
+    link_reset(&l);
+    menu_open();
+    CHECK(strstr(page(&l, "menu"), "USB Keyboard\tConnected"), "attached keyboard status");
+    CHECK(usb.part[0].len == 8 && usb.part[1].len == 8, "lengths %d %d", usb.part[0].len,
+          usb.part[1].len);
+    usb_send(1, 0, "\0\0\x28\0\0\0\0\0", 8), usb_poll(&o, t, 0, 1), key_log(s);
+    CHECK(!strcmp(s, "+116 "), "Enter: %s", s);
+    usb_send(2, 0, "\3\xcd\0", 3), usb_poll(&o, t, 0, 1), key_log(s);
+    CHECK(!strcmp(s, "+108 "), "Play with Enter held: %s", s);
+    usb_send(2, 0, "\3\0\0", 3), usb_send(1, 0, "\0\0\0\0\0\0\0\0", 8), usb_poll(&o, t, 0, 1),
+        key_log(s);
+    CHECK(strstr(s, "-116") && strstr(s, "-108"), "let go: %s", s);
+    usb_send(2, 0, "\3\x24\2", 3), usb_poll(&o, t, 0, 1), key_log(s);
+    CHECK(!strcmp(s, "+103 "), "Back: %s", s);
+    usb_send(1, -EPIPE, 0, 0), usb_poll(&o, t, 0, 1);
+    CHECK(usb.fd >= 0 && waiting[1], "a stall is got over");
+    /* A Bluetooth key can be held through USB presses and unplug. */
+    apply_keyboard(&o, &o.bt, K_NEXT, t);
+    key_log(s);
+    CHECK(!strcmp(s, "+163 "), "Bluetooth while USB Back held: %s", s);
+    int edit = edit_open();
+    usb_send(1, 0, "\2\0\4\0\0\0\0\0", 8);
+    usb_poll(&o, t, 0, 1);
+    CHECK(edit_key(edit) == 'A' && usb.kb.repeat && !key_log(s), "USB typing");
+    usb_send(2, 0, "\3\x24\2\0\0\0\0\0", 8);
+    usb_send(1, 0, "\0\0\0", 3); /* an incomplete packet is not a release */
+    usb_poll(&o, t, 0, 1);
+    CHECK(keyboard_repeat(&usb.kb, t + 380) > 0 && edit_key(edit) == 'A' && !key_log(s),
+          "receiver media interface or short key report cancelled repeat");
+    usb_gone = 1, usb_poll(&o, t, 0, 1), key_log(s);
+    CHECK(usb.fd < 0 && !strcmp(s, "-103 "), "unplugged: %s", s);
+    CHECK(!strstr(page(&l, "menu"), "USB Keyboard\tConnected"), "stale USB status");
+    menu_close();
+
+    CHECK(!usb.kb.repeat && keyboard_repeat(&usb.kb, t + 800) < 0 && edit_key(edit) < 0,
+          "repeat after unplug");
+    close(edit);
+    unlink(TYPING_SOCKET);
+    release_input(&o, &o.bt, t);
+    key_log(s);
+    CHECK(!strcmp(s, "-163 "), "USB released a Bluetooth key: %s", s);
+    /* a USB DAC with volume buttons isn't touched */
+    usb_gone = claimed = 0;
+    usb_file(USB_SYS "/1-1/devnum", "6\n", 2), usb_file(USB_DEV "/001/006", "", 0);
+    config[32] = 1, config[33] = 1; /* the first interface is sound */
+    usb_file(USB_SYS "/1-1/descriptors", config, sizeof config);
+    usb_due(t + 5000);
+    CHECK(usb.fd < 0 && !claimed && !strcmp(usb.skip[0], "1/6"), "a DAC was claimed: %x", claimed);
+    /* Connect after launch. The mouse stays with the system and the receiver's two
+     * interfaces arrive in one scan. A key held by both is released only once. */
+    config[32] = 3;
+    usb_file(USB_SYS "/1-1/descriptors", config, sizeof config);
+    usb_file(USB_SYS "/1-1/devnum", "7\n", 2);
+    usb_file(USB_DEV "/001/007", "", 0);
+    int hot[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, hot), "hotplug");
+    usb.uevent = hot[0];
+    static const char add[] = "add@/devices/usb1/1-1";
+    send(hot[1], add, sizeof add, 0);
+    usb_poll(&o, t, 1, 0);
+    CHECK(usb_due(t + 250) == 50 && usb.fd < 0, "probed before the interfaces arrived");
+    CHECK(usb_due(t + 300) == -1 && usb.fd >= 0 && claimed == 3, "hotplug");
+    apply_keyboard(&o, &o.bt, K_CENTRE, t);
+    usb_send(1, 0, "\0\0\x28\0\0\0\0\0", 8);
+    usb_poll(&o, t, 0, 1);
+    release_input(&o, &o.bt, t);
+    key_log(s);
+    CHECK(!strcmp(s, "+116 "), "Bluetooth dropped USB Enter: %s", s);
+    usb_detach(&o, "shutdown", t);
+    key_log(s);
+    CHECK(!strcmp(s, "-116 ") && !claimed && !usb.parts, "shutdown: %s", s);
+    close(hot[0]), close(hot[1]);
+    usb.uevent = -1;
 }
 
 static void extra(void) {
@@ -745,6 +976,8 @@ int main(void) {
     controllers();
     keyboards();
     le_inputs();
+    pages();
+    usb_keyboards();
     printf("%d of %d checks failed\n", fails, checks);
     return fails != 0;
 }

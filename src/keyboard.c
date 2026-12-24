@@ -27,8 +27,10 @@ static unsigned navigation(int key) {
     case 0x50:
         return K_PREV;
     case 0x51:
+    case 0x4e: /* Page Down */
         return K_DOWN;
     case 0x52:
+    case 0x4b: /* Page Up */
         return K_UP;
     default:
         return 0;
@@ -50,9 +52,11 @@ static int character(int key, int shift, int caps) {
     case 0x2a:
         return 8;
     case 0x4a:
+    case 0x4b:
     case 0x52:
         return 1;
     case 0x4d:
+    case 0x4e:
     case 0x51:
         return 5;
     case 0x4f:

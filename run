@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installed as run in the app folder. Q2 Pod runs it when Bluetooth turns on (q2app's bt=1) and
-# stops it with a TERM to the loop's pid in /tmp/q2-devices when Bluetooth turns off. The app runs
+# Q2 Pod runs this when Devices opens or Bluetooth turns on (q2app's bt=1). Switching Bluetooth
+# off sends a TERM to the loop's pid in /tmp/q2-devices. The app runs
 # from /tmp, never the card: it and this launcher are copied there first and the card's copy of
 # this script is left at once (exec), so nothing keeps the card busy and USB storage can always
 # take it. After a failed run the loop starts the app again at once with -c, so it lets go of any
@@ -23,7 +23,7 @@ fi
     end() {
         [ -n "$child" ] && kill -TERM $child 2>/dev/null && wait $child
         [ "$(cat /tmp/q2-devices.ertm 2>/dev/null)" = N ] && echo 0 > $ertm
-        rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run /tmp/q2-devices.ertm
+        rm -f $pid /tmp/q2-devices.bin /tmp/q2-devices.run /tmp/q2-devices.ertm /tmp/q2-devices.browse.sock
         exit 0
     }
     trap end TERM INT
