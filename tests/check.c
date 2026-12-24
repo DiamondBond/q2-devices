@@ -135,6 +135,12 @@ static const u8 pad_desc[] = {
     0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x81, 0x03, 0xc0
 };
 
+/* a keyboard (the boot layout) sending its media keys */
+static const u8 kb[] = { 0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7,
+                         0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01,
+                         0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xff,
+                         0x00, 0x05, 0x07, 0x19, 0x00, 0x2a, 0xff, 0x00, 0x81, 0x00, 0xc0 };
+
 static void remotes(void) {
     /* Consumer Control, report 3: one 16-bit usage, an array (the common remote) */
     static const u8 cc[] = { 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x15,
@@ -146,6 +152,12 @@ static void remotes(void) {
                 (const u8 *)"\x03\x00\x00", 3, "+163 -163 ");
     remote_case("consumer volume", cc, sizeof cc, (const u8 *)"\x03\xe9\x00",
                 (const u8 *)"\x03\x00\x00", 3, "");
+    remote_case("menu select", cc, sizeof cc, (const u8 *)"\x03\x41\x00",
+                (const u8 *)"\x03\x00\x00", 3, "+116 -116 ");
+    remote_case("menu left", cc, sizeof cc, (const u8 *)"\x03\x44\x00", (const u8 *)"\x03\x00\x00",
+                3, "+165 -165 ");
+    remote_case("back", cc, sizeof cc, (const u8 *)"\x03\x24\x02", (const u8 *)"\x03\x00\x00", 3,
+                "+103 -103 ");
     remote_case("another report", cc, sizeof cc, (const u8 *)"\x04\xcd\x00",
                 (const u8 *)"\x04\x00\x00", 3, "");
     /* a bitmap of usages, no report ID: Vol+, Vol-, Play/Pause, Next, Prev, then 3 bits pad */
@@ -162,16 +174,11 @@ static void remotes(void) {
                               0x0c, 0x00, 0x81, 0x02, 0x95, 0x07, 0x81, 0x01, 0xc0 };
     remote_case("extended usage", ext, sizeof ext, (const u8 *)"\x01", (const u8 *)"\x00", 1,
                 "+108 -108 ");
-    /* a keyboard (the boot layout) sending its media keys */
-    static const u8 kb[] = { 0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7,
-                             0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01,
-                             0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xff,
-                             0x00, 0x05, 0x07, 0x19, 0x00, 0x2a, 0xff, 0x00, 0x81, 0x00, 0xc0 };
     remote_case("keyboard next", kb, sizeof kb, (const u8 *)"\x00\x00\xeb\x00\x00\x00\x00\x00",
                 (const u8 *)"\0\0\0\0\0\0\0\0", 8, "+163 -163 ");
     remote_case("keyboard play", kb, sizeof kb, (const u8 *)"\x02\x00\x04\xe8\x00\x00\x00\x00",
                 (const u8 *)"\0\0\0\0\0\0\0\0", 8, "+108 -108 ");
-    /* twelve usages, one bit each: the ninth on is past the kept eight and reads as none */
+    /* twelve usages, one bit each: keys past eight still count */
     static const u8 b12[] = { 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x25,
                               0x01, 0x75, 0x01, 0x95, 0x0c, 0x09, 0x30, 0x09, 0x40,
                               0x09, 0x41, 0x09, 0x42, 0x09, 0x43, 0x09, 0x44, 0x09,
@@ -180,7 +187,7 @@ static void remotes(void) {
     remote_case("12 usages, the 8th", b12, sizeof b12, (const u8 *)"\x80\x00",
                 (const u8 *)"\x00\x00", 2, "+163 -163 ");
     remote_case("12 usages, the 9th", b12, sizeof b12, (const u8 *)"\x00\x01",
-                (const u8 *)"\x00\x00", 2, "");
+                (const u8 *)"\x00\x00", 2, "+108 -108 ");
     /* a controller's descriptor (a Gamepad, and a Consumer report for its Xbox button) */
     static const u8 gp[] = { 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0xc0,
                              0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02, 0x0a,
@@ -203,7 +210,8 @@ static void remotes(void) {
         for (int j = 0; j < dn; ++j) d[j] = j < bn && rand() % 4 ? base[j] : (u8)rand();
         for (int j = 0; j < rn; ++j) r[j] = (u8)rand();
         hid_parse(d, dn, &h);
-        remote_keys(&h, r, rn);
+        struct keyset down;
+        remote_keys(&h, r, rn, &down);
         pad_read(&h, r, rn, &p);
         free(d), free(r);
     }
@@ -263,6 +271,184 @@ static void gamepads(void) {
     hid_parse(sim, sizeof sim, &l.hid);
     pad_read(&l.hid, (const u8 *)"\xff\x03\x00", 3, &l.pad);
     CHECK(!l.pad.lt && l.pad.rt == 1023, "brake, accelerator: %u, %u", l.pad.lt, l.pad.rt);
+}
+
+static int edit_open(void) {
+    struct sockaddr_un a = { AF_UNIX, TYPING_SOCKET };
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    unlink(TYPING_SOCKET);
+    CHECK(fd >= 0 && !bind(fd, (void *)&a, sizeof a), "open edit");
+    return fd;
+}
+
+static void controllers(void) {
+    struct link l = { .mac = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 } };
+    struct out o = { .keyfd = key_pipe[1], .wheelfd = wheel_pipe[1] };
+    link_reset(&l);
+    const char *info = BT_STORE "/AA:BB:CC:DD:EE:FF/11:22:33:44:55:66/info";
+    static const int products[] = { 0x05c4, 0x09cc, 0x0ce6, 0x0df2 };
+    char s[256];
+    u8 r[] = { 0xa1, 1, 128, 128, 0, 0, 0x28, 0, 0, 0, 0 };
+    for (int i = 0; i < 4; ++i) {
+        snprintf(s, sizeof s, "[General]\nName=Pad\n[DeviceID]\nVendor=1356\nProduct=%d\n",
+                 products[i]);
+        put(info, s);
+        link_kind(&l); /* the same basic report layout as pad_desc */
+        r[6] = 0x28, r[7] = r[8] = 0;
+        report(&l, &o, r, sizeof r, 0);
+        CHECK(l.kind == GAMEPAD && l.pad.btn == B_A && o.keys == K_CENTRE, "Cross %04x: %x",
+              products[i], l.pad.btn);
+        r[6] = 0x58, r[7] = 0x30, r[8] = 1;
+        report(&l, &o, r, sizeof r, 0);
+        CHECK(l.pad.btn == (B_X | B_B | B_VIEW | B_MENU | B_GUIDE), "Sony buttons %04x: %x",
+              products[i], l.pad.btn);
+    }
+    put(BUTTONS_FILE, "Pad=- B\n");
+    link_kind(&l);
+    r[6] = 0x38, r[7] = r[8] = 0;
+    report(&l, &o, r, sizeof r, 0);
+    CHECK(l.pad.btn == B_B, "override Sony defaults: %x", l.pad.btn);
+    out_release(&o);
+    key_log(s);
+    unlink(BUTTONS_FILE);
+
+    /* Separate D-pad bits, a button bank on a second report and axes on both. */
+    static const u8 split[] = { 5,    1,    9, 5,    0xa1, 1,    0x85, 1,    0x15, 0,    0x25,
+                                255,  0x75, 8, 0x95, 1,    9,    0x30, 0x81, 2,    0xa4, 0x25,
+                                1,    0x75, 1, 0x95, 4,    0x19, 0x90, 0x29, 0x93, 0x81, 2,
+                                0x95, 2,    9, 0x3d, 9,    0x3e, 0x81, 2,    0x81, 3,    0xb4,
+                                0x85, 2,    9, 0x31, 0x81, 2,    5,    9,    0x75, 1,    0x95,
+                                8,    0x25, 1, 0x19, 1,    0x29, 8,    0x81, 2,    0xc0 };
+    CHECK(le_map(&l, &o, "10:20:30:40:50:60", split, sizeof split) && l.kind == GAMEPAD,
+          "LE controller");
+    le_report(&l, &o, 1, (const u8 *)"\x80\x34", 2);
+    le_report(&l, &o, 2, (const u8 *)"\x90\x01", 2);
+    CHECK(l.pad.btn == (D_RIGHT | B_A | B_VIEW | B_MENU) && l.pad.lx == 32896 && l.pad.ly == 37008,
+          "split: %x, %u %u", l.pad.btn, l.pad.lx, l.pad.ly);
+    le_report(&l, &o, 1, (const u8 *)"\x80\x08", 2);
+    CHECK(l.pad.btn == (D_LEFT | B_A), "D-pad left lost A: %x", l.pad.btn);
+    le_lost(&l, &o);
+    CHECK(!o.keys && !l.pad.btn, "controller held after LE loss");
+    key_log(s);
+    static const u8 four[] = { 5,    1, 9,    5, 0xa1, 1, 9,    0x39, 0x15, 1,
+                               0x25, 4, 0x75, 4, 0x95, 1, 0x81, 0x42, 0xc0 };
+    hid_parse(four, sizeof four, &l.hid);
+    static const unsigned dirs[] = { 0, D_UP, D_RIGHT, D_DOWN, D_LEFT, 0 };
+    for (u8 d = 0; d < 6; ++d)
+        CHECK(pad_read(&l.hid, &d, 1, &l.pad) && l.pad.btn == dirs[d], "4-way hat %d", d);
+}
+
+static int edit_key(int fd) {
+    u8 b[2];
+    return recv(fd, b, sizeof b, 0) == 1 ? b[0] : -1;
+}
+
+static void keyboards(void) {
+    struct link l = { 0 };
+    struct out o = { .keyfd = key_pipe[1], .wheelfd = wheel_pipe[1] };
+    char s[256];
+    link_reset(&l);
+    hid_parse(kb, sizeof kb, &l.hid);
+    l.kind = REMOTE;
+    u8 r[] = { 0xa1, 0, 0, 0x28, 0, 0, 0, 0, 0 }, up[] = { 0xa1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    long t = 1000;
+    report(&l, &o, r, sizeof r, t);
+    int edit = edit_open();
+    report(&l, &o, r, sizeof r, t);
+    report(&l, &o, up, sizeof up, t);
+    key_log(s);
+    CHECK(!strcmp(s, "+116 -116 ") && edit_key(edit) < 0, "opening key submitted the edit");
+    static const struct {
+        u8 mods, key, want;
+    } cases[] = { { 0, 4, 'a' },    { 2, 4, 'A' },    { 32, 0x1e, '!' }, { 0, 0x27, '0' },
+                  { 0, 0x2c, ' ' }, { 2, 0x34, '"' }, { 0, 0x38, '/' },  { 0, 0x61, '9' },
+                  { 0, 0x39, 0 },   { 0, 0x1d, 'Z' }, { 2, 0x1d, 'z' },  { 1, 4, 0 },
+                  { 4, 5, 0 },      { 0x80, 6, 0 },   { 0, 0x39, 0 },    { 0, 0x2a, 8 },
+                  { 0, 0x50, 2 },   { 0, 0x4f, 6 },   { 0, 0x4a, 1 },    { 0, 0x4d, 5 },
+                  { 0, 0x52, 1 },   { 0, 0x51, 5 },   { 0, 0x28, 13 },   { 0, 0x58, 13 },
+                  { 0, 0x29, 27 } };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        r[1] = cases[i].mods, r[3] = cases[i].key;
+        report(&l, &o, r, sizeof r, t);
+        report(&l, &o, r, sizeof r, t);
+        if (cases[i].want == 13 || cases[i].want == 27)
+            CHECK(keyboard_repeat(&l.kb, t + 500) < 0, "submit or cancel repeated");
+        report(&l, &o, up, sizeof up, t);
+        int got = edit_key(edit);
+        CHECK(got == (cases[i].want ? cases[i].want : -1) && edit_key(edit) < 0 && !key_log(s) &&
+                  !o.dir && keyboard_repeat(&l.kb, t + 500) < 0,
+              "key %02x mods %x: got %d", r[3], r[1], got);
+    }
+    r[3] = 4;
+    report(&l, &o, r, sizeof r, t);
+    report(&l, &o, up, sizeof up - 1, t);
+    r[3] = 1; /* rollover */
+    report(&l, &o, r, sizeof r, t);
+    CHECK(edit_key(edit) == 'a' && keyboard_repeat(&l.kb, t + 379) == 1 && edit_key(edit) < 0 &&
+              keyboard_repeat(&l.kb, t + 380) == 55 && edit_key(edit) == 'a',
+          "repeat");
+    close(edit);
+    edit = edit_open();
+    CHECK(keyboard_repeat(&l.kb, t + 435) < 0 && edit_key(edit) < 0, "repeat followed focus");
+    report(&l, &o, up, sizeof up, t);
+    dry = 1;
+    r[3] = 5;
+    report(&l, &o, r, sizeof r, t);
+    report(&l, &o, up, sizeof up, t);
+    dry = 0;
+    CHECK(edit_key(edit) < 0, "dry run typed");
+    close(edit);
+    unlink(TYPING_SOCKET);
+    r[3] = 0x2c, r[4] = 0x2a, r[5] = 0x50, r[6] = 0x4f, r[7] = 0x51;
+    report(&l, &o, r, sizeof r, t);
+    int down = 0, x0 = -1, acc = 0;
+    int ticks = run(&o, &t, 60, &down, &x0, &acc);
+    report(&l, &o, up, sizeof up, t);
+    ticks += run(&o, &t, 300, &down, &x0, &acc);
+    key_log(s);
+    CHECK(!strcmp(s, "+103 +108 +165 +163 -103 -108 -165 -163 ") && ticks == 1 && !down,
+          "key navigation: %s, %d ticks", s, ticks);
+}
+
+/* A keyboard bitmap and a Consumer Control on different LE Report characteristics. */
+static void le_inputs(void) {
+    static const u8 map[] = { 0x05, 1,    0x09, 6,    0xa1, 1,    0x85, 1,    0x05, 7,
+                              0x19, 0x28, 0x29, 0x2f, 0x15, 0,    0x25, 1,    0x75, 1,
+                              0x95, 8,    0x81, 2,    0xc0, 0x05, 0x0c, 0x09, 1,    0xa1,
+                              1,    0x85, 2,    0x09, 0xb5, 0x95, 1,    0x81, 2,    0xc0 };
+    struct link l = { 0 };
+    struct out o = { .keyfd = key_pipe[1], .wheelfd = wheel_pipe[1] };
+    const char *addr = "10:20:30:40:50:60";
+    char s[256];
+    link_reset(&l);
+    CHECK(!le_map(&l, &o, "bad", map, sizeof map) &&
+              !le_map(&l, &o, "10:20:30:40:50:6x", map, sizeof map) &&
+              !le_map(&l, &o, addr, map, 8) && !l.le,
+          "invalid map replaced link");
+    CHECK(le_map(&l, &o, addr, map, sizeof map) && l.le && l.kind == REMOTE && l.mac[0] == 0x60 &&
+              l.mac[5] == 0x10,
+          "composite LE keyboard");
+    u8 on[] = { 1, 1 }, off[] = { 0 };
+    le_report(&l, &o, 0, on, 1);
+    le_report(&l, &o, 3, on, 1);
+    le_report(&l, &o, 1, on, 2);
+    CHECK(!key_log(s), "unexpected ID or size accepted");
+    le_report(&l, &o, 1, on, 1);
+    le_report(&l, &o, 2, on, 1);
+    le_report(&l, &o, 1, off, 1);
+    le_lost(&l, &o);
+    le_report(&l, &o, 2, on, 1);
+    key_log(s);
+    CHECK(!l.le && !strcmp(s, "+116 +163 -116 -163 "), "split LE keys: %s", s);
+    CHECK(le_map(&l, &o, addr, kb, sizeof kb), "unnumbered map");
+    u8 enter[8] = { 0, 0, 0x28 };
+    le_report(&l, &o, 1, enter, sizeof enter);
+    le_report(&l, &o, 0, enter, sizeof enter - 1);
+    CHECK(!key_log(s), "unnumbered report with ID or missing byte");
+    le_report(&l, &o, 0, enter, sizeof enter);
+    le_lost(&l, &o);
+    key_log(s);
+    CHECK(!strcmp(s, "+116 -116 "), "unnumbered LE keys: %s", s);
 }
 
 static void extra(void) {
@@ -399,6 +585,19 @@ int main(void) {
     u8 g[] = { 0x02, 0x01 };
     xbox_decode(g, 2, &l.pad);
     CHECK(l.pad.btn & B_GUIDE, "guide");
+    xbox_decode(real, 16, &l.pad);
+    CHECK(l.pad.btn == (B_LB | B_GUIDE), "report 1 released report 2");
+    g[1] = 0;
+    xbox_decode(g, 2, &l.pad);
+    set_report(0, 0, 0x14, 0x8000, 0x8000);
+    xbox_decode(rep + 1, 17, &l.pad);
+    CHECK(l.pad.btn == (B_GUIDE | B_VIEW), "newer Xbox View and Guide: %x", l.pad.btn);
+    rep[16] = 0;
+    xbox_decode(rep + 1, 17, &l.pad);
+    CHECK(!l.pad.btn, "embedded Guide stuck");
+    rep[17] = 1;
+    xbox_decode(rep + 1, 17, &l.pad);
+    CHECK(l.pad.btn == B_VIEW, "AC Back no longer View");
     CHECK(!xbox_decode((const u8 *)"\x05\x00", 2, &l.pad), "unknown report decoded");
     link_reset(&l);
 
@@ -543,6 +742,9 @@ int main(void) {
     remotes();
     gamepads();
     unsetenv("Q2_APP_DIR");
+    controllers();
+    keyboards();
+    le_inputs();
     printf("%d of %d checks failed\n", fails, checks);
     return fails != 0;
 }
